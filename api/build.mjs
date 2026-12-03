@@ -10,6 +10,7 @@
  * instead of being a property the deploy script happens to preserve.
  */
 import { cp, mkdir, rm, readFile, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFileSync } from 'node:child_process'
@@ -21,7 +22,27 @@ const dist = join(apiDir, 'dist')
 await rm(dist, { recursive: true, force: true })
 
 // 1. Compile: tsc emits dist/api/src/... and dist/scripts/....
-execFileSync('npx', ['tsc', '-p', join(apiDir, 'tsconfig.json')], {
+//
+// The compiler is run from THIS package's node_modules by absolute path, not via
+// `npx` from the repository root.
+//
+// `npx tsc` resolves from the current working directory, and `rootDir` forces
+// cwd to the repo root (see the tsconfig comment) — where CI has no node_modules
+// at all, because `api/` is an independent package installed separately. npx
+// then falls back to downloading the deprecated `tsc@2.0.4` typo-squat instead of
+// the real compiler, which fails with "This is not the tsc command you are
+// looking for". Resolving the binary directly makes the failure mode honest and
+// independent of which node_modules happen to exist above the working directory.
+const tscBin = join(apiDir, 'node_modules', 'typescript', 'bin', 'tsc')
+if (!existsSync(tscBin)) {
+  console.error(
+    `TypeScript not found at ${tscBin}.\n` +
+    'Run `npm --prefix api ci` (or `npm ci` inside api/) before building.'
+  )
+  process.exit(1)
+}
+
+execFileSync(process.execPath, [tscBin, '-p', join(apiDir, 'tsconfig.json')], {
   cwd: repoRoot,
   stdio: 'inherit'
 })
