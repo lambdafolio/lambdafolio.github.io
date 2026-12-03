@@ -17,7 +17,7 @@
  */
 import { readFileSync, writeFileSync } from 'node:fs'
 import {
-  checkCorrection, checkNewEntry, verdictFor, loadCorpus, resolveEntry
+  checkCorrection, checkNewEntry, checkEnrich, verdictFor, loadCorpus, resolveEntry
 } from './lib/triage-checks.mjs'
 import { needsSlugOverride } from './lib/slugify.mjs'
 
@@ -50,6 +50,12 @@ function labelsFor(verdict, findings, extra = []) {
     for (const code of ['leads-only', 'has-primary-source']) {
       if (findings.some(f => f.code === code)) labels.push(code)
     }
+  }
+  // `enrich` is a route, not a state: it tells the intake skill to expand an
+  // existing row instead of creating one. It rides alongside whichever state
+  // label applies, so `queued` still means "a human agreed".
+  if (findings.some(f => f.code === 'stub-row' || f.code === 'has-article')) {
+    labels.push('enrich')
   }
   labels.push(...extra)
   return [...new Set(labels)]
@@ -143,6 +149,42 @@ function buildReport(proposal) {
     }
   }
 
+  // An expansion of an existing row. This is the intent that `duplicate` used to
+  // swallow: "this stub needs filling out" carries no field and no value, so it
+  // could not be a correction, and naming an existing language made it a
+  // duplicate. It creates the same kind of queued issue as a new entry — the
+  // thread is still the audit trail — but carries the `enrich` label so the queue
+  // consumer expands a row instead of scaffolding one.
+  if (proposal.kind === 'enrich') {
+    const { findings, target } = checkEnrich({
+      entry: proposal.entry,
+      sources: proposal.sources,
+      note: proposal.rationale
+    })
+
+    if (!target) {
+      const verdict = verdictFor(findings)
+      const state = stateFor(verdict)
+      return {
+        verdict,
+        state,
+        labels: labelsFor(state, findings),
+        findings,
+        comment: renderEnrichEcho(proposal, findings, null, state)
+      }
+    }
+
+    const verdict = verdictFor(findings)
+    const state = stateFor(verdict)
+    return {
+      verdict,
+      state,
+      labels: labelsFor(state, findings),
+      findings,
+      comment: renderEnrichEcho(proposal, findings, target, state)
+    }
+  }
+
   // New entry.
   const { findings, slug } = checkNewEntry({
     name: proposal.name,
@@ -185,7 +227,7 @@ function closingLine(state) {
     return 'This needs a curator decision, so it will not be auto-queued. Leave a note if you have more detail; a curator will pick it up.'
   }
   if (state === 'duplicate') {
-    return 'This already exists, so there is nothing to queue. Use the correction form on that entry if something there is wrong.'
+    return 'This already exists, so there is nothing to queue. If the row is thin, ask for it to be filled out — that is a different request, and it can be queued. If a fact on the row is wrong, name the field and I will re-read it.'
   }
   return 'Nothing further is needed from you.'
 }
@@ -202,8 +244,17 @@ function closingLine(state) {
 function openingLine(kind, state, resolved) {
   const actionable = state === 'confirm-needed' || state === 'needs-info'
   const q = actionable ? ' Is that right?' : ''
-  if (kind === 'correction') {
-    return `I read this as a **correction** to [${resolved.name}](/languages/${resolved.slug}).${q}`
+  const href = resolved ? `/${resolved.collection ?? 'languages'}/${resolved.slug}` : null
+  if (kind === 'correction' && resolved) {
+    return `I read this as a **correction** to [${resolved.name}](${href}).${q}`
+  }
+  if (kind === 'enrich') {
+    // An expansion that failed to resolve is still an expansion. Falling through
+    // to the new-entry sentence said "I read this as a request for a new entry"
+    // next to "No entry matches …", which is self-contradicting.
+    return resolved
+      ? `I read this as a request to **expand** [${resolved.name}](${href}).${q}`
+      : `I read this as a request to **expand an existing entry**.${q}`
   }
   return `I read this as a request for a **new entry**.${q}`
 }
@@ -230,6 +281,25 @@ function renderNewEntryEcho(proposal, findings, slug, state) {
   if (proposal.name) lines.push(`- **Language** — ${proposal.name}`)
   if (slug) lines.push(`- **Row would live at** — \`/languages/${slug}\``)
   if (proposal.aliases?.length) lines.push(`- **Also known as** — ${proposal.aliases.join(', ')}`)
+  if (proposal.sources?.length) lines.push(`- **Source** — ${proposal.sources.join(' ')}`)
+  if (proposal.rationale) lines.push('', `> ${proposal.rationale}`)
+
+  lines.push(...renderChecks(findings))
+  lines.push('', closingLine(state))
+  return lines.join('\n')
+}
+
+/**
+ * The echo for an expansion: which row, where it lives, and what to read from.
+ *
+ * It names the row's *current* state ("currently a stub" / "already has an
+ * article") because that is the one thing the submitter cannot see from their own
+ * request, and it is the difference between "fill this in" and "go deeper".
+ */
+function renderEnrichEcho(proposal, findings, target, state) {
+  const lines = [openingLine('enrich', state, target), '']
+  if (target) lines.push(`- **Entry** — \`/${target.collection ?? 'languages'}/${target.slug}\``)
+  else if (proposal.entry) lines.push(`- **Entry** — \`${proposal.entry}\``)
   if (proposal.sources?.length) lines.push(`- **Source** — ${proposal.sources.join(' ')}`)
   if (proposal.rationale) lines.push('', `> ${proposal.rationale}`)
 

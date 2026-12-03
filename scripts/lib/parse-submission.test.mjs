@@ -120,6 +120,22 @@ it('leaves a genuinely new name as new-entry', () => {
   assert.equal(p.entry, null)
 })
 
+it('a new-entry that resolved to an existing row is an expansion', () => {
+  // The model answers `new-entry` for "Koka needs more info" because the text
+  // names the language; it cannot know the row already exists, but resolution
+  // did. A row cannot be created twice, so this is "grow it", not "add it".
+  const p = normalise({
+    ...FULL,
+    kind: 'new-entry',
+    entry: 'languages/koka',
+    field: null,
+    name: 'Koka',
+    sources: ['https://github.com/koka-lang/koka']
+  }, corpus)
+  assert.equal(p.kind, 'enrich')
+  assert.equal(p.entry, 'languages/koka')
+})
+
 console.log('normalise: kind is reconciled against the payload')
 
 // The exact shape the model returned for a bare name ("Datalog"), which is a
@@ -140,14 +156,20 @@ it('a correction with no field is not a correction', () => {
   assert.notEqual(p.kind, 'correction')
 })
 
-it('a fieldless correction that names a language becomes new-entry', () => {
-  // It must stay a *request about that language* so triage can run the duplicate
-  // check against `name`. Labeling it a correction produced "I read this as a
-  // correction to Datalog" followed by "I could not tell which field this
-  // corrects" — a self-contradicting reply to an unambiguous request.
-  const p = normalise(bareName, corpus)
+it('a fieldless correction that names a language and no row stays new-entry', () => {
+  // Without a row there is nothing to expand, so it must stay a *request about
+  // that language* so triage can run the duplicate check against `name`.
+  const p = normalise({ ...bareName, entry: null }, corpus)
   assert.equal(p.kind, 'new-entry')
   assert.equal(p.name, 'Datalog')
+})
+
+it('a fieldless correction that points at a row is an enrich', () => {
+  // "this is a stub, here is the repo" has no field and no value, so it could
+  // only ever be a duplicate. It is an expansion request.
+  const p = normalise(bareName, corpus)
+  assert.equal(p.kind, 'enrich')
+  assert.equal(p.entry, 'languages/datalog')
 })
 
 it('a fieldless correction keeps the entry it pointed at', () => {
@@ -155,11 +177,34 @@ it('a fieldless correction keeps the entry it pointed at', () => {
   assert.equal(normalise(bareName, corpus).entry, 'languages/datalog')
 })
 
-it('recovers the language name when the model gave only an entry path', () => {
-  // Without a name the duplicate check has nothing to match on, so the request
-  // would be treated as net-new.
-  const p = normalise({ ...bareName, name: null }, corpus)
-  assert.equal(p.name, 'Datalog')
+it('an enrich naming a language that is absent is unclear', () => {
+  const p = normalise({ ...bareName, entry: null, name: 'Zzqx Fresh' }, corpus)
+  assert.equal(p.kind, 'new-entry')
+})
+
+it('an enrich entry is kept in its own collection', () => {
+  const p = normalise({
+    ...bareName,
+    kind: 'enrich',
+    entry: 'paradigms/object-oriented',
+    name: null
+  }, corpus)
+  assert.equal(p.kind, 'enrich')
+  assert.equal(p.entry, 'paradigms/object-oriented')
+})
+
+it('a correction to a non-language row survives resolution', () => {
+  // The pencils on paradigm/feature/family/generation pages used to arrive as
+  // `needs-info` because `resolveEntry` refused anything but `languages/…`.
+  const p = normalise({
+    ...FULL,
+    kind: 'correction',
+    entry: 'features/closures',
+    field: 'note',
+    proposed: 'Ships with every modern language.'
+  }, corpus)
+  assert.equal(p.entry, 'features/closures')
+  assert.equal(p.kind, 'correction')
 })
 
 it('a fieldless correction with no entry and no name is unclear', () => {

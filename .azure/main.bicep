@@ -52,6 +52,13 @@ param githubAppPrivateKey string = ''
 @description('Org that owns the App installation, e.g. "lambdafolio".')
 param githubAppInstallationOwner string = 'lambdafolio'
 
+@description('GitHub App OAuth client id. Enables the sign-in submission path.')
+param githubAppClientId string = ''
+
+@description('GitHub App OAuth client secret. Never leaves this app; also seals the OAuth state.')
+@secure()
+param githubAppClientSecret string = ''
+
 @description('Allowed browser origin for CORS. The site origin in production.')
 param allowedOrigin string = 'https://lambdafolio.github.io'
 
@@ -210,6 +217,11 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
         { name: 'GITHUB_APP_ID', value: githubAppId }
         { name: 'GITHUB_APP_PRIVATE_KEY', value: githubAppPrivateKey }
         { name: 'GITHUB_APP_INSTALLATION_OWNER', value: githubAppInstallationOwner }
+        // OAuth (user-to-server) credentials. Empty here disables the sign-in
+        // submission path (/api/submit answers 501) and leaves the bot-authored
+        // path working, so a missing secret degrades instead of breaking.
+        { name: 'GITHUB_APP_CLIENT_ID', value: githubAppClientId }
+        { name: 'GITHUB_APP_CLIENT_SECRET', value: githubAppClientSecret }
         { name: 'GITHUB_REPO', value: 'lambdafolio/lambdafolio.github.io' }
         { name: 'ALLOWED_ORIGIN', value: allowedOrigin }
         // Salt for the hashed-IP rate limiter (see api/src/rate-limit.ts).

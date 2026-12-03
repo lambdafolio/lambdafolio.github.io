@@ -47,20 +47,33 @@ concurrency:
 
 jobs:
   triage:
-    # Our intake template, and an open issue. `suggestion` is created by
-    # .github/workflows/labels.yml — GitHub drops a label that does not exist,
-    # silently, which would make this job never run at all.
+    # Two entry paths, and the gate has to admit both:
     #
-    # `queued` is excluded on purpose. An issue opened by the intake Function
-    # (api/) arrives already confirmed — the visitor accepted the echo in the
-    # page before the issue existed — so re-triaging it would double-parse a
-    # settled request and, worse, could move it back to `confirm-needed` where
-    # the author check can never pass (the author is the service, not the
-    # visitor). See docs/intake-api-plan.md §5.
+    #   A. an *issue* event — a new submission from the issue template, or the
+    #      author editing it. Our intake template, so `suggestion`, and not yet
+    #      confirmed, so not `queued`.
+    #
+    #   B. a *comment* on a `queued` issue. This is the confirmation/correction
+    #      reply on an issue the intake Function created. It carries no
+    #      `suggestion` label (the function deliberately omits it, because
+    #      `suggestion` is what starts the reply-to-confirm loop) and it *is*
+    #      `queued`.
+    #
+    # The gate used to be "`suggestion` and not `queued`" for both events, which
+    # silently skipped every reply on a function-created issue: the author check
+    # that only the issue author may confirm was downstream of this gate, so it
+    # could never run and a misreading could not be corrected in-thread. Widening
+    # it is safe because the parse step still refuses to run except for `issues`
+    # events and replies classified `reparse` — a bare "yes" is handled by the
+    # confirm step and never re-parses.
     if: |
-      contains(github.event.issue.labels.*.name, 'suggestion') &&
-      !contains(github.event.issue.labels.*.name, 'queued') &&
-      github.event.issue.state == 'open'
+      github.event.issue.state == 'open' && (
+        (github.event_name == 'issue_comment' &&
+          contains(github.event.issue.labels.*.name, 'queued')) ||
+        (github.event_name == 'issues' &&
+          contains(github.event.issue.labels.*.name, 'suggestion') &&
+          !contains(github.event.issue.labels.*.name, 'queued'))
+      )
     runs-on: ubuntu-latest
     permissions:
       contents: read

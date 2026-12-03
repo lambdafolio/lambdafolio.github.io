@@ -92,13 +92,37 @@ Do not write the entry from this skill. Hand off:
 | the echo says | dispatch to |
 | --- | --- |
 | new language | `language-entry` with the name |
-| correction to an existing row | apply per §5 of this file |
+| correction to an existing row | apply per "Applying a queued correction" |
+| **expand an existing row** (`enrich` label) | the row's own entry skill, in *expand* mode — see §4a |
 | paradigm | `paradigm-entry` with the key |
 | feature | `feature-entry` with the key |
 | track 2 (visual / notation / pre-1900) | **stop** — see §5 |
 
 One language per invocation, gates between, as `language-entry` already
 requires.
+
+### 4a. `enrich` is not a duplicate
+
+An `enrich` issue is a request to **fill out a row that already exists**, with a
+source to grow it from. It arrives `queued` and carries the `enrich` label plus
+the row's path in the echo (`- **Entry** — \`/languages/koka\``).
+
+The distinction matters: creating the row again is wrong, and a correction
+applies one field to one row — which is not what "this stub needs more info"
+asks for. Dispatch to the row's own entry skill (`language-entry`,
+`paradigm-entry`, `feature-entry`) and tell it the row exists and is thin, with
+the supplied source as the starting point.
+
+The echo's own finding says which case it is:
+
+```text
+✓ /languages/koka is currently a stub, so this is a fill-in request.
+✓ /languages/koka already has an article; this asks for it to go deeper.
+```
+
+A *stub* can be written from scratch (the body is the scaffold seed). An entry
+with an article **must not** have its curated prose overwritten — extend it, or
+say why the request needs an owner decision.
 
 ### 5. Track 2 stops here
 
