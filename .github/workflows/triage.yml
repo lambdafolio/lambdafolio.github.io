@@ -47,29 +47,31 @@ concurrency:
 
 jobs:
   triage:
-    # Two entry paths, and the gate has to admit both:
+    # Two entry paths, and the gate has to admit both — for *both* event kinds:
     #
-    #   A. an *issue* event — a new submission from the issue template, or the
-    #      author editing it. Our intake template, so `suggestion`, and not yet
-    #      confirmed, so not `queued`.
+    #   A. a `suggestion` issue that is not yet `queued`. This is the issue
+    #      template's path: the bot echoes, and the submitter replies to confirm
+    #      or correct.
     #
-    #   B. a *comment* on a `queued` issue. This is the confirmation/correction
-    #      reply on an issue the intake Function created. It carries no
-    #      `suggestion` label (the function deliberately omits it, because
-    #      `suggestion` is what starts the reply-to-confirm loop) and it *is*
-    #      `queued`.
+    #   B. a `queued` issue. This is an issue the intake Function created — it
+    #      arrives confirmed, so it has no `suggestion` label. Replies here are
+    #      corrections, and must still reach the job or the author check below
+    #      them can never run.
     #
-    # The gate used to be "`suggestion` and not `queued`" for both events, which
-    # silently skipped every reply on a function-created issue: the author check
-    # that only the issue author may confirm was downstream of this gate, so it
-    # could never run and a misreading could not be corrected in-thread. Widening
-    # it is safe because the parse step still refuses to run except for `issues`
-    # events and replies classified `reparse` — a bare "yes" is handled by the
-    # confirm step and never re-parses.
+    # Both *comment* branches matter separately. An earlier revision of this gate
+    # required `queued` for comments, which silently killed path A: a plain "yes"
+    # on a template-created issue matched nothing and the job never ran. The
+    # original gate (before any of this) covered both by accident, because it had
+    # no `event_name` condition at all.
+    #
+    # `issues` events stay narrow: only our template, and only before
+    # confirmation — re-triaging a confirmed issue would move it back to
+    # `confirm-needed`, where it would look unconfirmed.
     if: |
       github.event.issue.state == 'open' && (
         (github.event_name == 'issue_comment' &&
-          contains(github.event.issue.labels.*.name, 'queued')) ||
+          (contains(github.event.issue.labels.*.name, 'suggestion') ||
+           contains(github.event.issue.labels.*.name, 'queued'))) ||
         (github.event_name == 'issues' &&
           contains(github.event.issue.labels.*.name, 'suggestion') &&
           !contains(github.event.issue.labels.*.name, 'queued'))
@@ -151,12 +153,25 @@ jobs:
             const names = issue.labels.map(l => (typeof l === 'string' ? l : l.name))
             if (names.includes('queued')) return
 
-            // confirm-needed -> queued is the only promotion in the pipeline, and
-            // it happens exactly here: a human agreed with the echo.
-            for (const label of ['confirm-needed', 'needs-info']) {
-              if (names.includes(label)) {
-                await github.rest.issues.removeLabel({ owner, repo, issue_number, name: label }).catch(() => {})
-              }
+            // Only a `confirm-needed` issue may be promoted. Without this, the
+            // widened job gate lets an author confirm an issue that triage had
+            // already judged non-actionable — `duplicate`, `needs-curator`, or
+            // `needs-info` — and the promotion below would queue it anyway.
+            //
+            // `needs-info` is checked here rather than removed below: the earlier
+            // version silently stripped it on the way to `queued`, which turned
+            // "I cannot queue this as written" into a queued request the moment
+            // the author replied "yes" to it.
+            if (!names.includes('confirm-needed')) {
+              await github.rest.issues.createComment({
+                owner, repo, issue_number,
+                body: 'This is not waiting on a confirmation, so I have not queued it. If the reading is wrong, reply with a correction and I will re-read it.'
+              })
+              return
+            }
+
+            for (const label of ['confirm-needed']) {
+              await github.rest.issues.removeLabel({ owner, repo, issue_number, name: label }).catch(() => {})
             }
             await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ['queued'] })
 
@@ -218,9 +233,15 @@ jobs:
       # The deterministic half. Reads the proposal, re-resolves the entry against
       # the corpus, re-checks vocabulary membership, classifies the sources, and
       # emits the state — which is `confirm-needed`, never `queued`.
+      #
+      # The guard is `== 'false'`, not `!= 'true'`. A skipped parse writes NOTHING
+      # to its `skip` output, so `!= 'true'` is satisfied by an empty string and
+      # these steps ran with no `proposal.json` on disk. That was masked while the
+      # job gate excluded comments; now that a plain "yes" reaches this job, a
+      # skipped parse would fail it here instead of passing quietly.
       - name: Check proposal
         id: check
-        if: steps.parse.outputs.skip != 'true'
+        if: steps.parse.outputs.skip == 'false'
         run: |
           set -euo pipefail
           node scripts/triage-report.mjs --proposal proposal.json --out verdict.json
@@ -231,7 +252,7 @@ jobs:
           "
 
       - name: Echo back and label
-        if: steps.parse.outputs.skip != 'true'
+        if: steps.parse.outputs.skip == 'false'
         uses: actions/github-script@v9
         env:
           VERDICT_FILE: verdict.json

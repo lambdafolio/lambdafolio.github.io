@@ -241,6 +241,36 @@ it('the triage job runs for a comment on a queued issue', async () => {
   assert.match(gate, /'suggestion'/, 'the issues branch is still gated on suggestion')
 })
 
+it('the triage job also runs for a comment on a suggestion issue', async () => {
+  // The complementary half, and the one a later edit broke: a plain "yes" on a
+  // template-created issue (`suggestion`, not yet `queued`) is how a submission
+  // is confirmed. Gating comments on `queued` alone silently killed that path.
+  //
+  // The comment clause is sliced between two unambiguous markers — the
+  // `'issue_comment'` test and the `issues` clause that always follows it — rather
+  // than by matching up to the first `)`. That regex stopped at the close of the
+  // first `contains(...)` call and so never saw the second label, which made the
+  // assertion fail in CI while the gate itself was correct.
+  const fs = await import('node:fs')
+  const triage = fs.readFileSync(new URL('../../.github/workflows/triage.yml', import.meta.url), 'utf8')
+  const gate = triage.match(/\n    if: \|\n([\s\S]*?)\n    runs-on/)?.[1] ?? ''
+
+  const from = gate.indexOf("'issue_comment'")
+  const to = gate.indexOf("github.event_name == 'issues'")
+  assert.ok(from >= 0 && to > from, 'the gate must have a comment clause followed by an issues clause')
+  const commentClause = gate.slice(from, to)
+
+  assert.ok(
+    commentClause.includes("'suggestion'"),
+    'a comment on a suggestion issue must reach the job'
+  )
+  assert.ok(
+    commentClause.includes("'queued'"),
+    'and so must a comment on a queued one'
+  )
+  assert.match(commentClause, /\|\|/, 'the two are alternatives, not both required')
+})
+
 it('the parse step is still restricted to issue events and reparses', async () => {
   // Widening the job gate must not turn a bare "yes" into a second parse: the
   // parse step's own guard is what prevents that, so it has to survive.
@@ -250,6 +280,37 @@ it('the parse step is still restricted to issue events and reparses', async () =
 
   assert.match(parse, /github\.event_name == 'issues'/)
   assert.match(parse, /steps\.reply\.outputs\.action == 'reparse'/)
+})
+
+it('parse-dependent steps require a successful parse, not merely "not skipped"', async () => {
+  // A skipped parse writes NOTHING to its `skip` output, so `!= 'true'` is
+  // satisfied by an empty string. Both steps then ran with no `proposal.json` on
+  // disk and failed. Now that a plain "yes" reaches this job (a confirm, which
+  // does not parse), that would have broken every confirmation.
+  const fs = await import('node:fs')
+  const triage = fs.readFileSync(new URL('../../.github/workflows/triage.yml', import.meta.url), 'utf8')
+
+  for (const step of ['Check proposal', 'Echo back and label']) {
+    const guard = triage.match(new RegExp(`- name: ${step}[\\s\\S]*?\\n        if: (.*)`))?.[1] ?? ''
+    assert.equal(guard.trim(), "steps.parse.outputs.skip == 'false'", `${step} must require a real parse`)
+  }
+})
+
+it('confirmation only promotes an issue that is actually awaiting one', async () => {
+  // The widened gate admits the author's "yes" on any `suggestion` issue,
+  // including ones triage judged non-actionable (`duplicate`, `needs-curator`,
+  // `needs-info`). The confirm step must refuse to queue those rather than
+  // stripping the state label and pretending they were ready.
+  const fs = await import('node:fs')
+  const triage = fs.readFileSync(new URL('../../.github/workflows/triage.yml', import.meta.url), 'utf8')
+  const confirm = triage.match(/- name: Queue on confirmation[\s\S]*?addLabels/)?.[0] ?? ''
+
+  assert.match(confirm, /names\.includes\('confirm-needed'\)/, 'confirmation must require confirm-needed')
+  assert.doesNotMatch(
+    confirm,
+    /removeLabel\(\{[^}]*name: 'needs-info'/,
+    'needs-info must not be silently stripped on the way to queued'
+  )
 })
 
 console.log('reply classification')
