@@ -11,7 +11,7 @@
   "scripts": {
     "build": "node build.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --import ./src/preload-env.mjs dist/api/src/check-service.js && node dist/api/src/check-env.js && node --import ./src/preload-env.mjs dist/api/src/check-rate-limit.js && node dist/api/src/check-github-auth.js",
+    "test": "npm run build && node --import ./src/preload-env.mjs dist/api/src/check-service.js && node dist/api/src/check-env.js && node --import ./src/preload-env.mjs dist/api/src/check-rate-limit.js && node dist/api/src/check-github-auth.js && node dist/api/src/check-oauth.js",
     "verify": "npm run typecheck && npm run build && npm run test",
     "start": "func start"
   },

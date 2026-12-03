@@ -11,16 +11,77 @@ leaving the site**, complementing the GitHub-issue path in
 
 ---
 
+## 0. The shipping path: user-to-server OAuth (decided 2026-12-03)
+
+The site uses the **sign-in** route, not the anonymous one. A GitHub account is
+required, deliberately, because it is the spam control:
+
+```text
+POST /api/submit        { text } -> { url }        ask for an authorise URL
+GitHub authorise screen                            the account gate
+GET  /api/oauth/callback?code&state                 create the issue AS the visitor
+/suggest?issue=N                                    back to the site
+```
+
+Three things this buys that the anonymous `confirm` path does not:
+
+1. **The account requirement survives.** With a bot-authored issue the *service*
+   is the account, so "GitHub account required" quietly becomes false.
+2. **The reply loop works — provided the triage gate admits it.** `triage.yml`
+   accepts a confirmation only from `issue.user.login`, so authorship has to be
+   the visitor's. But the job-level gate originally required the `suggestion`
+   label and excluded `queued`, while function-created issues carry neither: every
+   reply was skipped before the author check could run. The gate now has a
+   separate branch for `issue_comment` events on `queued` issues, and
+   `triage-report.test.mjs` asserts both branches exist.
+3. **No secrets to store.** The user token is minted from the OAuth `code`, used
+   for exactly one request, and discarded. There is no session to leak.
+
+**Known limitation (verify before relying on it).** A user-to-server token is
+bounded by what the signed-in person may do. Opening an issue needs write access,
+so a visitor who is not a collaborator may be refused with 403 even though
+GitHub's own UI would let them file one. `createIssue` names that case explicitly
+and points at the fallback. Testing it needs a second account; it is unverified.
+
+The submission travels sealed inside the OAuth `state` parameter
+(`api/src/oauth.ts`): AES-256-GCM with a key derived from the App's client secret,
+a 15-minute expiry, and the text as the plaintext. No table, no TTL job, no delete
+path — the callback verifies and decrypts in one step.
+
+`sealState`/`openState` are the only place a submission crosses two requests, so
+`api/src/check-oauth.ts` tests the three properties that matter: round-trip,
+tamper rejection, and TTL rejection with a *valid* signature.
+
+**Enabling it** needs two things, both in the GitHub App settings (the App, not a
+second OAuth App — its OAuth client is the same one):
+
+| setting | value |
+| --- | --- |
+| Redirect URI | `https://lambdafolio-prod-intake.azurewebsites.net/api/oauth/callback` |
+| Client secret | generate once, then `npm run dotenvx:set:production GITHUB_APP_CLIENT_SECRET <value>` |
+
+`GITHUB_APP_CLIENT_ID` is the App's public client id, shown on the App's settings
+page (`Client ID:` above the OAuth section).
+Both are read from the decrypted `.env.production` and passed to Bicep by the
+deploy workflow, so the project still holds exactly one secret
+(`DOTENV_PRIVATE_KEY_PRODUCTION`).
+
+Empty credentials are a valid state: `/api/submit` answers **501**, and the site
+falls back to the prefilled-issue link.
+
+---
+
 ## 1. Why an API at all, when a redirect already works
 
 The site's `/suggest` page sends the visitor to GitHub's issue form. That works,
-but it costs two things: a GitHub account *to submit*, and the confirmation
-round-trip (the bot echoes its reading, the visitor replies "yes").
+but it costs a GitHub *form page*: the visitor leaves, fills nothing (the text is
+prefilled), and presses Submit on GitHub's own UI.
 
-`docs/suggestion-intake-plan.md` §5 rejected a Function because "the only thing
-it would add is anonymous submission". That is precisely the point: an inline
-form lets someone who has no GitHub account file a request, and confirms before
-the issue exists rather than after.
+The API keeps the account requirement and removes that page. What it does **not**
+do — and what an earlier revision of this document assumed — is remove the account
+requirement. Anonymous submission was built and then rejected as the shipping
+choice: a GitHub account is simultaneously the abuse control and the thing that
+makes an issue reply-able by its author. See §0.
 
 ## 2. The confirm flow, and why it had to move
 
@@ -232,15 +293,25 @@ Recorded so they are not rediscovered.
 
 ## 9. Still open
 
-- **The site does not call the API yet.** `/suggest` still redirects to GitHub.
-  Wiring it needs the deployed function routes to be confirmed first, then a
-  fetch from the page plus the echo-then-confirm UI.
-- **Function routes are not registered on the live app.** The worker runs (root
-  returns 200) but `/api/parse` returns 404, because the code package was never
-  successfully mounted — `config-zip` is unavailable in this environment
-  ("This API isn't available in this environment yet!"), and a hand-driven blob
-  URL produced 503. The GitHub-hosted runner in `deploy-intake.yml` has working
-  deploy paths, so this is expected to resolve on the first CI run.
+- **DONE (2026-12-03): the site calls the API.** `/suggest` posts to
+  `/api/submit` and follows the returned authorise URL; the callback redirects
+  back with `?issue=N`, `?echo=…` or `?error=…`. The route list is confirmed live
+  (`/api/parse` answers 200 with CORS for the site origin), so the old
+  "routes are not registered" note below is resolved.
+- **Blocked on one manual step: the OAuth client secret.** Code, infrastructure
+  and the redirect URI are in place. Until `GITHUB_APP_CLIENT_SECRET` is set in
+  `.env.production`, `/api/submit` answers 501 and the page uses the
+  prefilled-issue fallback. That is a deliberate degraded state, not a bug.
+- **The anonymous `/api/confirm` still exists and is unused by the site.** It is
+  kept because it is the only path that works without an App OAuth client, and
+  `api/src/check-service.ts` covers it. Delete it if the OAuth path proves
+  sufficient; nothing on the site would change.
+- **No budget alert resource yet.** `dailyMemoryTimeQuota` is the enforcement; a
+  budget alert would add notification without a hard stop.
+- **App-setting names are not validated by ARM.** The duplicate-setting
+  incident (§7.3) shows the platform will happily accept a template that fails
+  at deploy time; a small CI check that compiles the template and asserts unique
+  setting names would prevent a repeat.
 - **No budget alert resource yet.** `dailyMemoryTimeQuota` is the enforcement; a
   budget alert would add notification without a hard stop.
 - **App-setting names are not validated by ARM.** The duplicate-setting

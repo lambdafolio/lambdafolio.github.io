@@ -21,6 +21,7 @@
  */
 import { loadEnv } from './env.js'
 import { installationToken } from './github-auth.js'
+import { userToken } from './oauth.js'
 import { requestProposal, normalise, systemPrompt } from '../../scripts/parse-submission.mjs'
 import { buildReport } from '../../scripts/triage-report.mjs'
 import { loadCorpus } from '../../scripts/lib/triage-checks.mjs'
@@ -66,9 +67,8 @@ export function __useTestConfigForTests(): void {
   secretsLoaded = true
 }
 
-/** A parsed proposal, as `normalise` produces it. */
-export interface Proposal {
-  kind: 'correction' | 'new-entry' | 'unclear'
+/** A parsed proposal, as `normalise` produces it. */export interface Proposal {
+  kind: 'correction' | 'new-entry' | 'enrich' | 'unclear'
   entry: string | null
   field: string | null
   proposed: unknown
@@ -255,7 +255,7 @@ export async function confirm(body: unknown): Promise<ConfirmResult> {
     throw new BadRequest(`That is ${text.length} characters; the limit is ${MAX_CHARS}.`)
   }
 
-  const { report } = await parseText(text)
+  const { proposal, report } = await parseText(text)
 
   // Only a clean or curator-deferred proposal may become an issue. A duplicate
   // or a needs-info request is answered in the page, not written to the tracker.
@@ -270,7 +270,11 @@ export async function confirm(body: unknown): Promise<ConfirmResult> {
   const issue = await createIssue({
     text,
     verdict: report.verdict,
-    comment: report.comment
+    kind: proposal.kind,
+    comment: report.comment,
+    // The anonymous path keeps bot authorship. It is still supported because it
+    // is what the deployed site's fallback uses; the OAuth path is preferred.
+    token: await appToken()
   })
 
   // Post the echo as a *comment*, not only inside the body.
@@ -288,8 +292,72 @@ export async function confirm(body: unknown): Promise<ConfirmResult> {
 }
 
 /**
- * Publish the service's own reading of the submission as a comment.
+ * An installation token, logging when it fell back to a PAT.
  *
+ * Kept as a helper so the warn lives once: an issue authored by a person rather
+ * than the bot means the App path is broken, and that should be visible in the
+ * log rather than inferred from an author name later.
+ */
+async function appToken(): Promise<string> {
+  const { token, source } = await installationToken()
+  if (source === 'pat-fallback') {
+    console.warn('[github] using a PAT fallback — App credentials are not working')
+  }
+  return token
+}
+
+/**
+ * Complete an OAuth submission: the callback's only job.
+ *
+ * Re-parses the text rather than trusting anything the browser held, for the same
+ * reason `confirm` does — the values that reach GitHub must be the ones this
+ * service derived, not ones a client could have edited before the redirect.
+ *
+ * Unlike `confirm`, this creates the issue **as the visitor**. That matters for
+ * more than attribution: `triage.yml` accepts a confirmation comment only from
+ * `issue.user.login`, so a bot-authored issue can never be corrected in-thread by
+ * the person who raised it.
+ */
+export async function submitAsUser(input: {
+  text: string
+  code: string
+}): Promise<{ created: true; issue: { number: number; url: string } }> {
+  ensureSecrets()
+
+  const text = String(input.text ?? '').trim()
+  if (!text) throw new BadRequest('Nothing to submit.')
+  if (text.length > MAX_CHARS) {
+    throw new BadRequest(`That is ${text.length} characters; the limit is ${MAX_CHARS}.`)
+  }
+
+  const { proposal, report } = await parseText(text)
+
+  if (!['queued', 'needs-curator'].includes(report.verdict)) {
+    // A duplicate or needs-info request is answered in the page, not written to
+    // the tracker. The caller shows the echo; the visitor can edit and retry.
+    throw new BadRequest(report.comment, 409)
+  }
+
+  const token = await userToken(String(input.code ?? ''))
+  const issue = await createIssue({
+    text,
+    verdict: report.verdict,
+    kind: proposal.kind,
+    comment: report.comment,
+    token
+  })
+
+  // The author can see their own echo in the issue body, and the skill reads the
+  // comment. Posting it also means the very first reply is possible: the author
+  // and the echo's author now differ by design, which is what the reply handler
+  // checks for.
+  await postEcho(issue.number, report.comment)
+
+  return { created: true, issue }
+}
+
+/**
+ * Publish the service's own reading of the submission as a comment.
  * Best-effort: a failed comment must not fail the submission, because the issue
  * already exists and the body carries the same text. The failure is logged so it
  * is visible in the Function App's log rather than silently swallowed.
@@ -329,23 +397,35 @@ async function postEcho(issueNumber: number, comment: string): Promise<void> {
  * reply-to-confirm flow, which must not apply here), and the issue is created
  * already `queued` because the visitor confirmed before it existed.
  *
- * Authentication is via a GitHub App installation token (see github-auth.mjs),
- * so the issue is authored by the bot rather than by a person's PAT.
+ * `token` is explicit rather than resolved here, because there are two callers
+ * with different authorship:
+ *
+ *   installation token → `lambdafolio-intake[bot]` is the author
+ *   user-to-server     → the visitor is the author
+ *
+ * The second is the one that keeps `triage.yml`'s reply handler working, since
+ * it only accepts a comment from `issue.user.login`. Passing a token in makes
+ * that a choice at the call site instead of a hidden default.
  */
 async function createIssue(
-  { text, verdict, comment }: { text: string; verdict: string; comment: string }
+  { text, verdict, kind, comment, token }: {
+    text: string
+    verdict: string
+    kind: string
+    comment: string
+    token: string
+  }
 ): Promise<{ number: number; url: string }> {
   const repo = process.env.GITHUB_REPO
   if (!repo) throw new BadRequest('The intake service is not configured.', 500)
 
-  const { token, source } = await installationToken()
-  if (source === 'pat-fallback') {
-    console.warn('[github] using a PAT fallback — issues will be authored by a person, not the bot')
-  }
-
   const firstLine = text.split('\n')[0]?.slice(0, 72) ?? ''
   const labels = ['queued']
   if (verdict === 'needs-curator') labels.push('needs-curator')
+  // `enrich` is the route label: it tells the queue consumer to expand an
+  // existing row instead of scaffolding a new one. Without it, a confirmed
+  // "fill this stub out" would create an issue the skill reads as a new entry.
+  if (kind === 'enrich') labels.push('enrich')
 
   const body = [
     'Submitted through the site form and confirmed inline before this issue existed,',
@@ -378,6 +458,22 @@ async function createIssue(
 
   if (!res.ok) {
     const detail = await res.text()
+
+    // 403 here has one likely cause worth naming: the *user-to-server* token is
+    // bounded by what the signed-in person may do. Opening an issue on a public
+    // repo needs write access (`issues: write` on the App is necessary but not
+    // sufficient), so a visitor who is not a collaborator is refused even though
+    // GitHub's own UI would let them file one.
+    //
+    // Surfacing that as "try again" would be a lie. The message points at the
+    // fallback, which works for anyone with an account.
+    if (res.status === 403) {
+      throw new BadRequest(
+        'GitHub will not let this account open an issue here. Use the GitHub issue form instead — it works for everyone.',
+        403
+      )
+    }
+
     throw new BadRequest(`GitHub refused the issue (${res.status}). ${detail.slice(0, 200)}`, 502)
   }
 

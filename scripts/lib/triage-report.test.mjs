@@ -67,6 +67,81 @@ it('a duplicate never reaches confirm-needed', () => {
   assert.deepEqual(r.labels, ['duplicate'])
 })
 
+// The four open suggestion issues (#58/#60/#61) were all "this row is thin".
+// That request has no field and no value, so it could not be a correction, and
+// naming an existing language made it a duplicate — the intake replied "use the
+// correction form", which would have failed the same way. `enrich` is the intent
+// those issues actually needed.
+it('an expansion of a thin row is queueable, not a duplicate', () => {
+  const r = buildReport({
+    kind: 'enrich', entry: 'languages/koka',
+    sources: ['https://github.com/koka-lang/koka']
+  })
+  assert.equal(r.verdict, 'queued')
+  assert.equal(r.state, 'confirm-needed')
+  assert.ok(r.labels.includes('enrich'), 'the queue consumer needs the route label')
+  assert.ok(r.labels.includes('has-primary-source'))
+  assert.ok(!r.labels.includes('duplicate'))
+})
+
+it('an expansion echo names the row it would grow', () => {
+  const r = buildReport({
+    kind: 'enrich', entry: 'languages/koka',
+    sources: ['https://github.com/koka-lang/koka']
+  })
+  assert.match(r.comment, /\*\*expand\*\*/)
+  assert.match(r.comment, /\/languages\/koka/)
+  assert.match(r.comment, /is currently a stub/)
+})
+
+it('an expansion with no source still queues, with the gap reported', () => {
+  const r = buildReport({ kind: 'enrich', entry: 'languages/koka' })
+  assert.equal(r.state, 'confirm-needed')
+  assert.ok(r.findings.some(f => f.code === 'no-source'))
+})
+
+it('an expansion of an unknown row is needs-info', () => {
+  const r = buildReport({ kind: 'enrich', entry: 'languages/zzqx-absent' })
+  assert.equal(r.state, 'needs-info')
+  assert.match(r.comment, /nothing to expand/i)
+})
+
+// The pencils on the paradigm/feature/family/generation pages used to arrive as
+// `needs-info` because `resolveEntry` refused anything but `languages/…`.
+it('a correction to a non-language row resolves', () => {
+  const r = buildReport({
+    kind: 'correction', entry: 'paradigms/object-oriented', field: 'year',
+    proposed: 1967, sources: [PRIMARY]
+  })
+  assert.equal(r.state, 'confirm-needed')
+  assert.match(r.comment, /\/paradigms\/object-oriented/)
+})
+
+it('an expansion with no source reports it once, not twice', () => {
+  // `checkEnrich` used to push its own `no-source` and then `checkSources` pushed
+  // another, so one echo listed the same problem twice.
+  const r = buildReport({ kind: 'enrich', entry: 'languages/koka' })
+  const noSource = r.findings.filter(f => f.code === 'no-source')
+  assert.equal(noSource.length, 1)
+})
+
+it('an unresolved expansion still reads as an expansion', () => {
+  // Falling through to the new-entry sentence put "I read this as a request for
+  // a new entry" directly above "No entry matches …", which contradicts itself.
+  const r = buildReport({ kind: 'enrich', entry: 'languages/zzqx-absent' })
+  assert.match(r.comment, /\*\*expand an existing entry\*\*/)
+  assert.doesNotMatch(r.comment, /request for a \*\*new entry\*\*/)
+})
+
+it('an expansion of a non-language row resolves', () => {
+  const r = buildReport({
+    kind: 'enrich', entry: 'features/closures',
+    sources: ['https://wiki.c2.com/?ClosuresAndObjectsAreEquivalent']
+  })
+  assert.equal(r.state, 'confirm-needed')
+  assert.ok(r.labels.includes('enrich'))
+})
+
 it('an out-of-vocabulary value needs a curator', () => {
   const r = buildReport({
     kind: 'correction', entry: SCALAR_ENTRY, field: 'typing',
@@ -146,6 +221,35 @@ it('proposing a different value is not a no-op', () => {
     proposed: 'gradual', sources: [PRIMARY]
   })
   assert.ok(!r.findings.some(f => f.code === 'no-op'))
+})
+
+console.log('workflow gate contract')
+
+it('the triage job runs for a comment on a queued issue', async () => {
+  // This is the bug the gate had: the job required `suggestion` and excluded
+  // `queued`, but a function-created issue has neither — so every reply was
+  // skipped, including the author check that makes confirmation mean anything.
+  //
+  // The gate is YAML, so it cannot be executed here; what this asserts is that it
+  // admits the *comment* branch at all, which is the property that regressed.
+  const fs = await import('node:fs')
+  const triage = fs.readFileSync(new URL('../../.github/workflows/triage.yml', import.meta.url), 'utf8')
+  const gate = triage.match(/\n    if: \|\n([\s\S]*?)\n    runs-on/)?.[1] ?? ''
+
+  assert.match(gate, /issue_comment/, 'a comment on a queued issue must reach the job')
+  assert.match(gate, /'queued'/, 'the comment branch is gated on queued')
+  assert.match(gate, /'suggestion'/, 'the issues branch is still gated on suggestion')
+})
+
+it('the parse step is still restricted to issue events and reparses', async () => {
+  // Widening the job gate must not turn a bare "yes" into a second parse: the
+  // parse step's own guard is what prevents that, so it has to survive.
+  const fs = await import('node:fs')
+  const triage = fs.readFileSync(new URL('../../.github/workflows/triage.yml', import.meta.url), 'utf8')
+  const parse = triage.match(/- name: Parse submission[\s\S]*?if: \|\n([\s\S]*?)\n        env:/)?.[1] ?? ''
+
+  assert.match(parse, /github\.event_name == 'issues'/)
+  assert.match(parse, /steps\.reply\.outputs\.action == 'reparse'/)
 })
 
 console.log('reply classification')

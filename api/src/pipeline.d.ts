@@ -47,15 +47,32 @@ declare module '*/scripts/triage-report.mjs' {
 }
 
 declare module '*/scripts/lib/triage-checks.mjs' {
-  /** Corpus indexes used to resolve and check entries. */
+  /** One row, tagged with the collection it lives in. */
+  export interface CorpusEntry {
+    collection: string
+    slug: string
+    name: string
+    raw: string
+  }
+
+  /**
+   * Corpus indexes used to resolve and check entries.
+   *
+   * `byName`/`bySlug`/`slugs` are languages-only (the new-entry duplicate check
+   * depends on that); `byKey` covers all five collections for corrections and
+   * expansions.
+   */
   export interface Corpus {
-    byName: Map<string, { slug: string; name: string; raw: string }>
-    bySlug: Map<string, { slug: string; name: string; raw: string }>
+    byName: Map<string, CorpusEntry>
+    bySlug: Map<string, CorpusEntry>
+    byKey: Map<string, CorpusEntry>
     slugs: Set<string>
+    all: CorpusEntry[]
+    collections: Map<string, Map<string, CorpusEntry>>
   }
 
   export function loadCorpus(): Corpus
-  export function resolveEntry(corpus: Corpus, target: string): { slug: string; name: string } | null
+  export function resolveEntry(corpus: Corpus, target: string): CorpusEntry | null
   export function checkCorrection(input: {
     entry: string | null
     field: string | null
@@ -67,6 +84,11 @@ declare module '*/scripts/lib/triage-checks.mjs' {
     sources: string[] | null
     kind?: string
   }): { findings: import('../../api/src/service.js').Finding[]; slug: string | null }
+  export function checkEnrich(input: {
+    entry: string | null
+    sources: string[] | null
+    note?: string | null
+  }): { findings: import('../../api/src/service.js').Finding[]; target: CorpusEntry | null }
   export function checkSources(
     sources: string[] | null,
     opts?: { named?: boolean }

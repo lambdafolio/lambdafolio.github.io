@@ -47,6 +47,7 @@ jobs:
               ['needs-curator',   'B60205', 'Needs a curator decision — track 2, or a schema/editorial call'],
               ['duplicate',       'CFD3D7', 'The subject already exists in the corpus'],
               ['declined',        'CFD3D7', 'Not a language, or not acceptable for this corpus'],
+              ['enrich',          '1D76DB', 'Expand an existing row rather than create one'],
 
               // --- provenance (describes cost, not state) ---
               ['has-primary-source', '0E8A16', 'At least one primary source (site, spec, repo)'],

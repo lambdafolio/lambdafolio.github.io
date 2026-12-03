@@ -114,6 +114,18 @@ jobs:
           BICEP_APP_ID: ${{ env.GITHUB_APP_ID }}
           BICEP_APP_KEY: ${{ env.GITHUB_APP_PRIVATE_KEY }}
           BICEP_APP_OWNER: ${{ env.GITHUB_APP_INSTALLATION_OWNER }}
+          # OAuth (user-to-server) credentials for the sign-in submission path.
+          # These come from the decrypted .env.production like every other app
+          # credential, NOT from GitHub secrets — the project holds exactly one
+          # secret (`DOTENV_PRIVATE_KEY_PRODUCTION`) and this keeps it that way.
+          #
+          # Empty is a valid state: the app answers /api/submit with 501 and the
+          # site falls back to the prefilled-issue flow.
+          #
+          # The secret also derives the key that seals the OAuth `state`, so
+          # rotating it invalidates any outstanding handoff — which is correct.
+          BICEP_CLIENT_ID: ${{ env.GITHUB_APP_CLIENT_ID }}
+          BICEP_CLIENT_SECRET: ${{ env.GITHUB_APP_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           az deployment group create \
@@ -126,7 +138,9 @@ jobs:
               "dotenvPrivateKeyProduction=$BICEP_DOTENV_KEY" \
               "githubAppId=$BICEP_APP_ID" \
               "githubAppPrivateKey=$BICEP_APP_KEY" \
-              "githubAppInstallationOwner=$BICEP_APP_OWNER"
+              "githubAppInstallationOwner=$BICEP_APP_OWNER" \
+              "githubAppClientId=$BICEP_CLIENT_ID" \
+              "githubAppClientSecret=$BICEP_CLIENT_SECRET"
 
       # Stage exactly what the app needs and nothing else.
       #

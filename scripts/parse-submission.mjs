@@ -74,8 +74,8 @@ export const PROPOSAL_KEYS = [
  */
 export function responseSkeleton() {
   return {
-    kind: 'correction | new-entry | unclear',
-    entry: 'languages/<slug> or null',
+    kind: 'correction | new-entry | enrich | unclear',
+    entry: '<collection>/<slug> or null',
     field: '<field name> or null',
     proposed: '["<value>"] for a list field, or "<value>" for a scalar field, or null',
     name: '<language name> or null',
@@ -92,11 +92,18 @@ export function responseSkeleton() {
  */
 function buildContext(corpus, vocab, fields) {
   const names = [...corpus.byName.values()].map(e => e.slug).sort()
+  const other = (corpus.all ?? [])
+    .filter(e => e.collection !== 'languages')
+    .map(e => `${e.collection}/${e.slug}`)
+    .sort()
   const vocabLines = Object.entries(AXIS_VOCAB)
     .map(([field, key]) => `  ${field}: ${(vocab[key] ?? []).sort().join(', ')}`)
   return [
     'CORPUS (language slugs that already exist — pick entry from here, never invent one):',
     names.join(', '),
+    '',
+    'OTHER ROWS (paradigms, families, generations, features — use collection/slug verbatim):',
+    other.join(', '),
     '',
     'FIELDS on a language row:',
     [...fields].sort().join(', '),
@@ -117,14 +124,16 @@ export function systemPrompt() {
     JSON.stringify(responseSkeleton(), null, 2),
     '',
     'RULES:',
-    '1. `kind` is one of three values, and the test is mechanical:',
+    '1. `kind` is one of four values, and the test is mechanical:',
     '   - "correction" — the text disputes a VALUE on an existing row. If you set',
-    '     `kind` to "correction", `field` MUST be non-null. A correction with no',
-    '     field is not a correction.',
-    '   - "new-entry" — the text names a language and asks for or about it, and',
-    '     states no value to change. `name` MUST be non-null. Naming a language is',
-    '     NOT a correction, even if that language already has a row: whether the row',
-    '     exists is decided later by looking it up, not by you.',
+    '     `kind` to "correction", `field` MUST be non-null, and `proposed` SHOULD be.',
+    '     A correction with no field is not a correction.',
+    '   - "enrich" — the text points at an existing row and asks for it to be filled',
+    '     out, expanded, or made deeper, and states NO value to change. `entry` MUST',
+    '     be non-null. Phrases like "this is a stub", "needs more info", "fill it',
+    '     out", "add detail", or a bare link to an existing row are all enrich.',
+    '   - "new-entry" — the text names a language that is NOT in the corpus above and',
+    '     states no value to change. `name` MUST be non-null.',
     '   - "unclear" — neither of the above.',
     '2. A correction SHOULD carry `entry` and `proposed` alongside `field`.',
     '3. Do NOT set `kind` to "correction" merely because you recognised the language',
@@ -203,7 +212,7 @@ export function missingKeys(raw) {
     if (!(key in raw)) { missing.push(key); continue }
     const v = raw[key]
     if (key === 'kind') {
-      if (!['correction', 'new-entry', 'unclear'].includes(v)) missing.push(key)
+      if (!['correction', 'new-entry', 'enrich', 'unclear'].includes(v)) missing.push(key)
     } else if (key === 'aliases' || key === 'sources') {
       if (v !== null && !Array.isArray(v)) missing.push(key)
     }
@@ -301,7 +310,7 @@ export function normalise(raw, corpus) {
   }
 
   const proposal = {
-    kind: src.kind === 'correction' || src.kind === 'new-entry' ? src.kind : 'unclear',
+    kind: src.kind === 'correction' || src.kind === 'new-entry' || src.kind === 'enrich' ? src.kind : 'unclear',
     // Read the model's entry first, then resolve it below. The original version
     // hardcoded `entry: null` here and never touched `src.entry`, which made the
     // `if (proposal.entry)` resolution block unreachable — so every correction
@@ -321,10 +330,12 @@ export function normalise(raw, corpus) {
 
   // Resolve the entry the model named against the real corpus. If it named a key
   // we do not have, treat that as "unknown" rather than passing it through — the
-  // whole point of `resolveEntry` is that only real rows survive.
+  // whole point of `resolveEntry` is that only real rows survive. The collection
+  // is preserved: a correction to `paradigms/object-oriented` must stay a
+  // paradigm, not be rewritten into a language path that does not exist.
   if (proposal.entry) {
     const hit = resolveEntry(corpus, proposal.entry)
-    proposal.entry = hit ? `languages/${hit.slug}` : null
+    proposal.entry = hit ? `${hit.collection ?? 'languages'}/${hit.slug}` : null
   }
 
   /**
@@ -354,27 +365,46 @@ export function normalise(raw, corpus) {
    *
    * Rules, in order:
    *   - `unclear` stays `unclear`; there is nothing to reconcile with.
-   *   - `correction` with no field is not a correction. If it named a language,
-   *     it is a request *about* that language; if that language exists it is a
-   *     duplicate (triage says so from `name`), and if it does not it is new.
+   *   - `correction` with no field is not a correction. If the text points at a
+   *     row that already exists, it is an **enrich** ("fill this out"); if it
+   *     merely names a language, it stays a `new-entry` so triage can answer
+   *     duplicate-vs-new from `name`; if it points nowhere, it is `unclear`.
+   *   - `enrich` with no resolvable entry is not an expansion. It falls back to
+   *     `new-entry` when it named a language, and to `unclear` otherwise.
    *   - `new-entry` with no name is not an entry. If it points at a row, it is a
    *     correction; if it points nowhere, there is nothing to act on.
+   *   - `new-entry` that resolved to a row *already in the corpus* is an
+   *     expansion request, not a new one. The model keeps answering `new-entry`
+   *     for "Koka needs more info" because the text does name the language; what
+   *     it cannot know is that the row exists — but `resolveEntry` did, and an
+   *     existing row cannot be created twice. Without this promotion, #58/#60/#61
+   *     stayed `duplicate` and the reply pointed at a correction form that would
+   *     have refused them too. A `new-entry` that resolved to *nothing* keeps its
+   *     kind, so triage can still say duplicate-vs-new from `name`.
+   *
+   * `enrich` exists because the three-intent shape had no way to say "this row is
+   * thin, here is what to read" — see checkEnrich in triage-checks.mjs.
    */
   const fieldlessCorrection = proposal.kind === 'correction' && !proposal.field
   const namelessNewEntry = proposal.kind === 'new-entry' && !proposal.name
+  const entrylessEnrich = proposal.kind === 'enrich' && !proposal.entry
 
   if (fieldlessCorrection) {
     // Keep `entry` intact: triage may still use it for context, and clearing it
     // would hide which row the submitter was talking about.
-    proposal.kind = proposal.name || proposal.entry ? 'new-entry' : 'unclear'
-    if (proposal.kind === 'new-entry' && !proposal.name && proposal.entry) {
-      // The model named the row but not the language. Recover the corpus name so
-      // the duplicate check has something to match on. `resolveEntry` already
-      // accepts a `languages/<slug>` path, so reuse it rather than re-parsing.
-      proposal.name = resolveEntry(corpus, proposal.entry)?.name ?? null
+    if (proposal.entry) {
+      proposal.kind = 'enrich'
+    } else {
+      proposal.kind = proposal.name ? 'new-entry' : 'unclear'
     }
+  } else if (entrylessEnrich) {
+    proposal.kind = proposal.name ? 'new-entry' : 'unclear'
   } else if (namelessNewEntry) {
     proposal.kind = proposal.entry ? 'correction' : 'unclear'
+  } else if (proposal.kind === 'new-entry' && proposal.entry) {
+    // Named a language that the corpus already has. That is not a new row, and
+    // it is not a correction (no field), so it is an expansion.
+    proposal.kind = 'enrich'
   }
 
   return proposal

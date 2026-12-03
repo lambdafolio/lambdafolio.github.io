@@ -62,7 +62,7 @@ const suggestUrl = computed(() => entrySuggestUrl(props.collection, props.slug))
         <!-- The site form: no GitHub account needed to *read*, and the parser
              echoes back what the request means before anything is queued. -->
         <NuxtLink
-          :to="entrySuggestUrl(props.collection, props.slug)"
+          :to="suggestUrl"
           class="text-sm hover:underline inline-flex items-center gap-1.5"
         >
           <UIcon name="i-lucide-pencil" class="size-4 shrink-0" aria-hidden="true" /> Suggest a correction

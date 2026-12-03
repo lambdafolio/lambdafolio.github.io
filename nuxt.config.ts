@@ -202,7 +202,21 @@ export default defineNuxtConfig({
     // Route path -> ISO timestamp of the page's latest commit.
     contentDates: contentCommitDates(),
     // Used for pages missing from `contentDates` (shallow clone).
-    contentDateFallback: gitHeadDate() ?? new Date().toISOString()
+    contentDateFallback: gitHeadDate() ?? new Date().toISOString(),
+
+    public: {
+      // The intake Function App is a *separate* origin: this site is static
+      // (GitHub Pages), so there is no server route to proxy through and the
+      // browser calls `https://<app>.azurewebsites.net/api/submit` directly. Its
+      // CORS setting allows exactly one origin (`ALLOWED_ORIGIN` in
+      // .azure/main.bicep), so this base is a build constant, not a secret.
+      //
+      // `NUXT_PUBLIC_INTAKE_BASE` can point a preview build at a staging app.
+      // An empty value disables the sign-in path and the suggest page falls back
+      // to the prefilled-issue flow, which needs no backend.
+      intakeBase:
+        process.env.NUXT_PUBLIC_INTAKE_BASE ?? 'https://lambdafolio-prod-intake.azurewebsites.net'
+    }
   },
 
   // GitHub Pages organization site, served from the domain root:

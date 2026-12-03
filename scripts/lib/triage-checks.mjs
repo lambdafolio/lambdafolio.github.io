@@ -147,24 +147,58 @@ export function classifySource(url) {
   return 'primary'
 }
 
-/** Every language file, indexed by its frontmatter `name`, lowercased for matching. */
+/** The five collections the site publishes, in the order they are offered. */
+export const COLLECTIONS = ['languages', 'paradigms', 'families', 'generations', 'features']
+
+/**
+ * Index every entry, by collection.
+ *
+ * `byName`/`bySlug`/`slugs` stay **languages-only** on purpose: the new-entry
+ * path treats a name collision as a `duplicate` (a duplicate `name` crashes the
+ * dev build via the UNIQUE index), so a paradigm called "Closures" must not make
+ * a language named "Closures" look taken. Everything that needs to talk about an
+ * existing row of *any* kind — a correction, an expansion — goes through
+ * `byKey` (`collection/slug`), which is why the suggest pencils on the paradigm,
+ * feature, family and generation pages used to dead-end: `resolveEntry` refused
+ * anything that was not `languages/…`.
+ *
+ * Each entry carries its `collection`, so a caller never has to re-derive it from
+ * the key, and the report can link to the right page.
+ */
 export function loadCorpus() {
-  const dir = join(CONTENT, 'languages')
   const byName = new Map()
   const bySlug = new Map()
+  const byKey = new Map()
   const slugs = new Set()
+  const all = []
+  const collections = new Map(COLLECTIONS.map(c => [c, new Map()]))
 
-  for (const file of readdirSync(dir)) {
-    if (!file.endsWith('.md')) continue
-    const slug = file.slice(0, -'.md'.length)
-    slugs.add(slug)
-    const raw = readFileSync(join(dir, file), 'utf8')
-    const name = raw.match(/^name:\s*"?([^"\n]+)"?\s*$/m)?.[1]?.trim()
-    if (!name) continue
-    byName.set(name.toLowerCase(), { slug, name, raw })
-    bySlug.set(slug, { slug, name, raw })
+  for (const collection of COLLECTIONS) {
+    const dir = join(CONTENT, collection)
+    if (!existsSync(dir)) continue
+
+    for (const file of readdirSync(dir)) {
+      if (!file.endsWith('.md')) continue
+      const slug = file.slice(0, -'.md'.length)
+      const raw = readFileSync(join(dir, file), 'utf8')
+      if (collection === 'languages') slugs.add(slug)
+
+      const name = raw.match(/^name:\s*"?([^"\n]+)"?\s*$/m)?.[1]?.trim()
+      if (!name) continue
+
+      const entry = { collection, slug, name, raw }
+      byKey.set(`${collection}/${slug}`, entry)
+      collections.get(collection).set(slug, entry)
+      all.push(entry)
+
+      if (collection === 'languages') {
+        byName.set(name.toLowerCase(), entry)
+        bySlug.set(slug, entry)
+      }
+    }
   }
-  return { byName, bySlug, slugs }
+
+  return { byName, bySlug, byKey, slugs, all, collections }
 }
 
 /**
@@ -226,12 +260,14 @@ function sameValue(a, b) {
 
 /**
  * Resolve a free-text target ("c++", "languages/cplusplus", "C Plus Plus") to a
- * corpus entry.
+ * corpus entry of any collection.
  *
- * Order matters: an explicit `collection/slug` wins, then an exact name, then a
- * slug, then a slug derived from the text. The last fallback is what makes a
- * bare "Kitten" resolve to `kitten` if that file exists — and *not* resolve if
- * the file is absent, which is the new-entry case.
+ * Order matters: an explicit `collection/slug` wins and may name any of the five
+ * collections — that is what makes a correction to `paradigms/object-oriented`
+ * resolvable at all. A bare name or slug is tried against the languages first,
+ * which preserves the old behaviour for a submission that just says "Koka", and
+ * only then against the other collections, so a suggestion that happens to match
+ * a feature name still finds its row instead of being called unknown.
  */
 export function resolveEntry(corpus, target) {
   const t = String(target ?? '').trim()
@@ -239,9 +275,8 @@ export function resolveEntry(corpus, target) {
 
   const explicit = t.match(/^(languages|paradigms|features|families|generations)\/([a-z0-9-]+)$/i)
   if (explicit) {
-    const [, collection, slug] = explicit
-    if (collection.toLowerCase() !== 'languages') return null
-    return corpus.bySlug.get(slug) ?? null
+    const key = `${explicit[1].toLowerCase()}/${explicit[2].toLowerCase()}`
+    return corpus.byKey.get(key) ?? null
   }
 
   const byName = corpus.byName.get(t.toLowerCase())
@@ -251,7 +286,16 @@ export function resolveEntry(corpus, target) {
   if (bySlug) return bySlug
 
   const derived = slugify(t)
-  return derived ? (corpus.bySlug.get(derived) ?? null) : null
+  if (derived) {
+    const byDerived = corpus.bySlug.get(derived)
+    if (byDerived) return byDerived
+    for (const entry of corpus.all) {
+      if (entry.slug === derived) return entry
+    }
+  }
+
+  // Last resort: an exact (case-insensitive) display name in another collection.
+  return corpus.all.find(e => e.name.toLowerCase() === t.toLowerCase()) ?? null
 }
 
 /**
@@ -261,7 +305,6 @@ export function resolveEntry(corpus, target) {
 export function checkCorrection({ entry, field, proposed, sources }) {
   const findings = []
   const vocab = loadVocab()
-  const schema = loadSchemaFields().get('languages') ?? new Set()
 
   const corpus = loadCorpus()
   const target = resolveEntry(corpus, entry)
@@ -273,6 +316,11 @@ export function checkCorrection({ entry, field, proposed, sources }) {
     })
     return { findings, target: null }
   }
+
+  // Fields differ per collection: `paradigms` has no `typing`, and a feature has
+  // no `year`. Using the language schema for every row is what made the pencils
+  // on the other four pages unresolvable even after the lookup was fixed.
+  const schema = loadSchemaFields().get(target.collection) ?? new Set()
 
   if (!field) {
     findings.push({
@@ -428,6 +476,76 @@ export function checkNewEntry({ name, sources, kind }) {
 
   findings.push(...checkSources(sources, { named: true }))
   return { findings, slug }
+}
+
+/**
+ * Check an **expansion** request: an existing row that is thin, plus a source
+ * that would fill it out.
+ *
+ * This is the intent the intake was missing, and its absence is what made
+ * #58/#60/#61 read as a dead end. "Koka is a stub, here is its repo" carries no
+ * field and no proposed value, so it could not be a `correction` (which requires
+ * both), and naming a language that already exists made it a `new-entry` →
+ * `duplicate`. The reply then said "use the correction form", which is exactly
+ * the thing that would have failed it too.
+ *
+ * So the rules are deliberately shallow, because the *request* is shallow: a row
+ * exists, and at least one source is offered to grow it from. Whether the row is
+ * genuinely thin is context for the curator, not a gate — a submitter is allowed
+ * to ask for more depth on a row that looks complete to us, and refusing that
+ * would be a quality judgement, not a structural one.
+ */
+export function checkEnrich({ entry, sources, note }) {
+  const findings = []
+  const corpus = loadCorpus()
+
+  if (!entry) {
+    findings.push({
+      code: 'missing-entry',
+      severity: 'error',
+      message: 'I could not tell which entry you want expanded. Name it as it appears on the site.'
+    })
+    return { findings, target: null }
+  }
+
+  const target = resolveEntry(corpus, entry)
+  if (!target) {
+    findings.push({
+      code: 'unknown-entry',
+      severity: 'error',
+      message: `No entry matches "${entry}", so there is nothing to expand. If it is a language that should exist, describe it as a new entry.`
+    })
+    return { findings, target: null }
+  }
+
+  // An expansion with no source is a note, not work, and `checkSources` reports
+  // it (as a warning) with better wording. Reporting it here too produced two
+  // identical `no-source` findings in one echo, which reads as two problems.
+
+  // Say out loud whether the row is *actually* thin, because it is the first
+  // thing a curator would otherwise check by hand.
+  const body = bodyOf(target.raw)
+  const thin = !body || /^TODO: Write the wiki article for .+\.$/.test(body.trim())
+  findings.push({
+    code: thin ? 'stub-row' : 'has-article',
+    severity: 'info',
+    message: thin
+      ? `/${target.collection}/${target.slug} is currently a stub, so this is a fill-in request.`
+      : `/${target.collection}/${target.slug} already has an article; this asks for it to go deeper.`
+  })
+
+  if (note) {
+    findings.push({ code: 'note', severity: 'info', message: note })
+  }
+
+  findings.push(...checkSources(sources, { named: true }))
+  return { findings, target }
+}
+
+/** The body text after the frontmatter, trimmed. */
+function bodyOf(raw) {
+  const match = String(raw ?? '').match(/^---\r?\n[\s\S]*?\r?\n---\r?\n([\s\S]*)$/)
+  return match ? match[1] : String(raw ?? '')
 }
 
 /**
