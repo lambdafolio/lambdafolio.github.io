@@ -186,27 +186,25 @@ jobs:
           ls -lh build/intake.zip
 
       - name: Deploy code
-        # Package deployment (the platform API it calls is `OneDeploy`) is the
-        # ONLY code-deployment technology Flex Consumption supports. It does not
-        # support ZIP push, external package URL, source control, or local Git —
-        # see the deployment-technology availability table. A plain blob PUT plus
-        # a restart therefore deploys nothing: the app keeps whatever package the
-        # platform last recorded, and a fresh app stays undeployed while the
-        # restart cheerfully returns 200.
+        # `config-zip` is the supported CLI route for Flex Consumption package
+        # deployment. The "ZIP deployment: Not supported" row in the deployment-
+        # technology table refers to ZIP-push *semantics* on other plans, not to
+        # this command: for Flex, `config-zip` performs package deployment (the
+        # `OneDeploy` API), which validates the package, stores it in the
+        # configured deployment container, and records it as the active package.
         #
-        # Push tools also do not write to the deployment container directly; they
-        # hand the package to the app's deployment endpoint, which validates it,
-        # stores it in the container, and records it as the active package.
-        # `az functionapp deploy` does exactly that and waits for the operation.
+        # `az functionapp deploy --type zip` is the wrong command here. It is a
+        # preview command that speaks the Kudu push API, and on a Flex app it
+        # fails with HTTP 415. It was chosen on a misreading of that table and
+        # cost a CI round-trip; `config-zip` was verified working against this
+        # app, where it registered all four functions.
         run: |
           set -euo pipefail
-          az functionapp deploy \
+          az functionapp deployment source config-zip \
             --resource-group "$RESOURCE_GROUP" \
             --name "$FUNCTION_APP_NAME" \
-            --src-path build/intake.zip \
-            --type zip \
-            --restart true \
-            --timeout 600000
+            --src build/intake.zip \
+            --timeout 600
 
       - name: Smoke test
         # Three checks, each proving a different layer. A deploy that returns 200
@@ -224,10 +222,21 @@ jobs:
           SMOKE_TEXT: 'Datalog'
         run: |
           set -euo pipefail
+          # `properties.defaultHostName`, not `defaultHostName`: on a Flex
+          # Consumption app the CLI does not surface the hostname at the top
+          # level, so the shorter query yields an empty string. The old app this
+          # replaced did answer the top-level form, which is why the bug only
+          # appeared after the move to Flex.
           HOST=$(az functionapp show \
             --resource-group "$RESOURCE_GROUP" \
             --name "$FUNCTION_APP_NAME" \
-            --query defaultHostName -o tsv)
+            --query 'properties.defaultHostName' -o tsv)
+          # An empty HOST makes curl exit 6 ("could not resolve host") and the
+          # step fails with no useful message, so say what actually went wrong.
+          if [ -z "$HOST" ] || [ "$HOST" = "None" ]; then
+            echo "::error::could not resolve the app hostname; nothing to smoke test"
+            exit 1
+          fi
           echo "host: $HOST"
 
           CODE=$(curl -s -o /tmp/empty.json -w '%{http_code}' \

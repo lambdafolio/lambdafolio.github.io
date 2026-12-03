@@ -11,7 +11,10 @@
 #   - the resource group (so Bicep can target it and the role stays narrow)
 #   - an Entra app registration + service principal for GitHub Actions
 #   - a federated credential trusting this repository's `azure-prod` environment
-#   - Contributor on that resource group only
+#   - Contributor and Role Based Access Control Administrator on that resource
+#     group only (the latter is required because .azure/main.bicep creates the
+#     app identity's storage role assignments, and Contributor cannot assign
+#     roles)
 #
 # The group is created here rather than by Bicep on purpose: at subscription
 # scope the deploying identity needs Contributor on the whole subscription, and
@@ -66,8 +69,48 @@ fi
 # this environment, on this repository, may exchange its OIDC token for access.
 # Any other workflow in the repo — including one on a fork — gets a different
 # subject and is refused.
-SUBJECT="repo:${REPO}:environment:${ENVIRONMENT_NAME}"
+#
+# GitHub embeds NUMERIC IDS in the subject it presents:
+#
+#   repo:lambdafolio@353922430/lambdafolio.github.io@259517962:environment:azure-prod
+#        ^owner login ^owner id  ^repo name           ^repo id
+#
+# A credential created with the old `repo:OWNER/NAME:environment:ENV` form never
+# matches, and login fails with AADSTS700213 before any deployment runs — which
+# is exactly what happened to the first deploy of this pipeline. Both forms are
+# valid per GitHub's docs, but the presented one is this one, so this is what has
+# to be configured.
+#
+# The ids are resolved from the API rather than hardcoded: they are what GitHub
+# will present, and a stale literal is the same failure in a harder-to-see place.
+# `--jq` is used (not `jq`) so the script needs no extra binary; `gh` is already
+# required to run this repo's workflows.
+echo "==> github repository ids"
+if ! command -v gh >/dev/null 2>&1; then
+  echo "error: gh is required to resolve the owner/repo numeric ids." >&2
+  echo "       install it, or set REPO_IDS='owner_id repo_id' to skip the lookup." >&2
+  exit 1
+fi
+
+if [ -n "${REPO_IDS:-}" ]; then
+  OWNER_ID="${REPO_IDS%% *}"
+  REPO_ID="${REPO_IDS##* }"
+else
+  OWNER_ID=$(gh api "repos/${REPO}" --jq '.owner.id')
+  REPO_ID=$(gh api "repos/${REPO}" --jq '.id')
+fi
+
+if [ -z "$OWNER_ID" ] || [ -z "$REPO_ID" ]; then
+  echo "error: could not resolve owner/repo ids for $REPO." >&2
+  exit 1
+fi
+
+OWNER_NAME="${REPO%%/*}"
+REPO_NAME="${REPO##*/}"
+SUBJECT="repo:${OWNER_NAME}@${OWNER_ID}/${REPO_NAME}@${REPO_ID}:environment:${ENVIRONMENT_NAME}"
 CRED_NAME="github-actions-${ENVIRONMENT_NAME}"
+echo "    owner id: $OWNER_ID"
+echo "    repo id:  $REPO_ID"
 echo "==> federated credential"
 echo "    subject: $SUBJECT"
 
