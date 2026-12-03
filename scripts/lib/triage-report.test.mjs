@@ -246,16 +246,29 @@ it('the triage job also runs for a comment on a suggestion issue', async () => {
   // template-created issue (`suggestion`, not yet `queued`) is how a submission
   // is confirmed. Gating comments on `queued` alone silently killed that path.
   //
-  // Asserted by isolating the comment branch and requiring that it accepts
-  // `suggestion` *or* `queued`.
+  // The comment clause is sliced between two unambiguous markers — the
+  // `'issue_comment'` test and the `issues` clause that always follows it — rather
+  // than by matching up to the first `)`. That regex stopped at the close of the
+  // first `contains(...)` call and so never saw the second label, which made the
+  // assertion fail in CI while the gate itself was correct.
   const fs = await import('node:fs')
   const triage = fs.readFileSync(new URL('../../.github/workflows/triage.yml', import.meta.url), 'utf8')
   const gate = triage.match(/\n    if: \|\n([\s\S]*?)\n    runs-on/)?.[1] ?? ''
-  const commentBranch = gate.match(/issue_comment'[\s\S]*?\)/)?.[0] ?? ''
 
-  assert.ok(commentBranch.includes("'suggestion'"), 'a comment on a suggestion issue must reach the job')
-  assert.ok(commentBranch.includes("'queued'"), 'and so must a comment on a queued one')
-  assert.match(commentBranch, /\|\|/, 'the two are alternatives, not both required')
+  const from = gate.indexOf("'issue_comment'")
+  const to = gate.indexOf("github.event_name == 'issues'")
+  assert.ok(from >= 0 && to > from, 'the gate must have a comment clause followed by an issues clause')
+  const commentClause = gate.slice(from, to)
+
+  assert.ok(
+    commentClause.includes("'suggestion'"),
+    'a comment on a suggestion issue must reach the job'
+  )
+  assert.ok(
+    commentClause.includes("'queued'"),
+    'and so must a comment on a queued one'
+  )
+  assert.match(commentClause, /\|\|/, 'the two are alternatives, not both required')
 })
 
 it('the parse step is still restricted to issue events and reparses', async () => {
