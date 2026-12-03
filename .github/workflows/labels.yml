@@ -65,6 +65,7 @@ jobs:
               // --- pipeline output ---
               ['drafted-by-pipeline', 'BFD4F2', 'Drafted by the backfill pipeline, not a session'],
               ['needs-review',        'FBCA04', 'Awaiting the owner reading the draft'],
+              ['ready-to-draft',      '1D76DB', 'A queued suggestion approved for the drafting pipeline to work'],
               ['refresh-prose',       'D4C5F9', 'Owner-approved: the pipeline may rewrite an existing body']
             ]
 

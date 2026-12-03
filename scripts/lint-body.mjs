@@ -96,35 +96,10 @@ function fmArray(fm, key) {
  * which is why the finding is a warning: it points a human at the entries
  * whose frontmatter claims more than their prose shows.
  */
-const FEATURE_SYNONYMS = {
-  'regex': ['regular expression', 'regular-expression'],
-  'pattern-matching': ['match', 'matching', 'destructuring'],
-  'first-class-functions': ['first-class', 'first class', 'function value', 'higher-order'],
-  'closures': ['closure', 'captured', 'capture'],
-  'prototypes': ['prototype', 'delegation'],
-  'modules': ['module', 'import', 'namespace'],
-  'macros': ['macro'],
-  'reflection': ['reflect'],
-  'lazy-evaluation': ['lazy', 'thunk'],
-  'dependent-types': ['dependent type', 'dependent-type']
-}
-
-const stem = (word) => word.toLowerCase().replace(/(ies)$/, 'y').replace(/(es|s)$/, '')
-
-function featureWitnessed(feature, prose) {
-  const hay = prose.toLowerCase().replace(/[`*_]/g, '')
-  const phrase = feature.replace(/-/g, ' ')
-  if (hay.includes(feature) || hay.includes(phrase)) return true
-  for (const syn of FEATURE_SYNONYMS[feature] ?? []) {
-    if (hay.includes(syn)) return true
-  }
-  // distinctive segments: "first-class-functions" is witnessed by "functions"
-  // or "closures"-style stems; skip short/stopword segments
-  return feature.split('-').some((part) => {
-    const s = stem(part)
-    return s.length >= 4 && new RegExp(`\\b${s}`).test(hay)
-  })
-}
+// The witness rule lives in `scripts/lib/feature-witness.mjs` so the drafting
+// pipeline applies exactly the same judgement. A second copy drifted once already
+// and silently dropped tags the lint accepts.
+import { featureWitnessed } from './lib/feature-witness.mjs'
 
 // Flat list of every prose-bearing candidate across all collections.
 const ENTRIES = COLLECTIONS.flatMap(collection =>
