@@ -78,27 +78,63 @@ const issueUrl = computed(() => {
   return `https://github.com/${REPO}/issues/new?${params.toString()}`
 })
 
-function onInput(event: Event) {
-  text.value = (event.target as HTMLTextAreaElement).value
+function onInput(value: string) {
+  text.value = value
   touched.value = true
 }
 
 /**
- * Copy the body as a safety net, in case GitHub ever stops honouring `?body=`.
- *
- * Fire-and-forget on purpose: no `await`, no state, no UI. Two reasons.
- *
- *   - An `await` here is what broke this page before. Awaiting the clipboard
- *     prompt spends the user activation, and the navigation that followed was
- *     treated as an unsolicited popup and blocked.
- *   - There is nothing honest to show. The visitor is in a new tab by the time a
- *     copy could resolve, so a "Copied" badge in this tab would be invisible to
- *     them, and a failure message would be noise about a path that is already
- *     redundant.
+ * Honeypot value. Bound to a field no person can see, so anything here means a
+ * script filled it. Sent with the payload; the API decides.
  */
-function onSend() {
+const honeypot = ref('')
+
+/**
+ * Clipboard feedback.
+ *
+ * The copy is a *backup* to the prefilled GitHub body, so failing it does not
+ * block the submission — but it used to be swallowed by an empty `.catch(() => {})`,
+ * which meant a browser that denies the Clipboard API (insecure origin, or a
+ * permission prompt dismissed) gave the visitor no way to tell whether their
+ * text was safe. A toast says which of the two happened, and the page copy under
+ * the box still explains that GitHub holds the real copy.
+ */
+const toast = useToast()
+
+/**
+ * Send's click handler: copy the body, then let the anchor navigate.
+ *
+ * The honeypot is checked here as a courtesy — filling it stops the navigation
+ * so the bot gets nothing — but enforcement is server-side, because a script
+ * bypasses this entirely.
+ */
+function onSend(event: Event) {
   if (!canSubmit.value) return
-  navigator.clipboard?.writeText(issueBody.value).catch(() => {})
+  if (honeypot.value.trim()) {
+    event.preventDefault()
+    return
+  }
+
+  // `clipboard` is undefined on insecure origins, so the optional call short
+  // circuits before a promise exists; both paths need to report.
+  const copied = navigator.clipboard?.writeText(issueBody.value)
+  if (!copied) {
+    toast.add({
+      title: 'Nothing was copied',
+      description: 'Your text is still in the box, and GitHub will get it prefilled.',
+      color: 'neutral',
+      icon: 'i-lucide-clipboard-x'
+    })
+    return
+  }
+  copied.catch(() => {
+    toast.add({
+      title: 'Could not reach the clipboard',
+      description: 'Your text is still in the box, and GitHub will get it prefilled.',
+      color: 'neutral',
+      icon: 'i-lucide-clipboard-x'
+    })
+  })
 }
 
 definePageMeta({
@@ -136,14 +172,36 @@ definePageMeta({
     -->
     <div class="mt-6">
       <label for="suggestion" class="sr-only">Your suggestion</label>
-      <textarea
+      <!--
+        Honeypot. Hidden with CSS and removed from the accessibility tree, so a
+        person never sees or hears it, but a script that fills every input will
+        populate it. The API refuses any submission where this is non-empty
+        (see api/src/service.mjs `looksLikeBot`).
+
+        `type="hidden"` is deliberately NOT used: bots skip hidden inputs, and
+        a hidden input is also skipped by some autofill heuristics. `aria-hidden`
+        plus `tabindex="-1"` keeps it away from keyboard and screen-reader users.
+      -->
+      <div class="absolute -left-[9999px] top-auto h-px w-px overflow-hidden" aria-hidden="true">
+        <label for="website">Website (leave this empty)</label>
+        <input
+          id="website"
+          v-model="honeypot"
+          type="text"
+          name="website"
+          tabindex="-1"
+          autocomplete="off"
+        >
+      </div>
+
+      <UTextarea
         id="suggestion"
-        :value="text"
-        rows="5"
+        :model-value="text"
+        :rows="5"
         :maxlength="MAX_CHARS"
         placeholder="Kitten&#10;https://kittenlang.org&#10;c++ has no gc"
-        class="w-full rounded-lg bg-[#0c0c0c] border border-(--ui-border-accented) focus:border-(--link-color) outline-none px-4 py-3 text-sm resize-y"
-        @input="onInput"
+        class="w-full"
+        @update:model-value="onInput"
       />
 
       <div class="flex items-center gap-4 mt-3">

@@ -50,8 +50,16 @@ jobs:
     # Our intake template, and an open issue. `suggestion` is created by
     # .github/workflows/labels.yml — GitHub drops a label that does not exist,
     # silently, which would make this job never run at all.
+    #
+    # `queued` is excluded on purpose. An issue opened by the intake Function
+    # (api/) arrives already confirmed — the visitor accepted the echo in the
+    # page before the issue existed — so re-triaging it would double-parse a
+    # settled request and, worse, could move it back to `confirm-needed` where
+    # the author check can never pass (the author is the service, not the
+    # visitor). See docs/intake-api-plan.md §5.
     if: |
       contains(github.event.issue.labels.*.name, 'suggestion') &&
+      !contains(github.event.issue.labels.*.name, 'queued') &&
       github.event.issue.state == 'open'
     runs-on: ubuntu-latest
     permissions:

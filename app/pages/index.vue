@@ -314,7 +314,7 @@ const ruleSummary = computed(() => describeState(state))
 
 <template>
   <div>
-    <header class="site-content_header mx-4 my-2">
+    <header class="mx-4 my-2">
       <div class="flex items-start gap-3 my-2">
         <h1 class="text-2xl font-semibold">
           Programming Languages
@@ -455,17 +455,29 @@ const ruleSummary = computed(() => describeState(state))
         </UCollapsible>
 
         <!-- Card grid -->
-        <div v-if="status === 'pending'" class="text-sm opacity-60 my-8">
-          Loading…
+        <!-- Skeletons mirror the card grid's shape, so the layout does not jump
+             when results arrive. -->
+        <div
+          v-if="status === 'pending'"
+          class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3"
+          aria-hidden="true"
+        >
+          <USkeleton v-for="n in 6" :key="n" class="h-24 w-full rounded-lg" />
         </div>
-        <div v-else-if="totalItems === 0" class="text-sm opacity-70 my-8 space-y-3">
-          <p>
-            No languages match the current filters.
-          </p>
-          <div v-if="relaxations.length" class="space-y-1.5">
+        <UEmpty
+          v-else-if="totalItems === 0"
+          variant="naked"
+          icon="i-lucide-filter-x"
+          title="No languages match the current filters"
+          description="Each value you pick narrows the set further, so a combination can exclude everything."
+          class="my-8"
+        >
+          <template v-if="relaxations.length" #body>
             <p class="text-xs opacity-60">
               Try loosening the rule:
             </p>
+          </template>
+          <template #actions>
             <UButton
               v-for="r in relaxations"
               :key="r.label"
@@ -474,12 +486,11 @@ const ruleSummary = computed(() => describeState(state))
               color="neutral"
               size="xs"
               icon="i-lucide-shuffle"
-              class="block"
               @click="applyRelaxation(r.apply)"
             />
-          </div>
-          <UButton label="Clear filters" variant="link" @click="clearAll" />
-        </div>
+            <UButton label="Clear filters" variant="link" @click="clearAll" />
+          </template>
+        </UEmpty>
         <div v-else class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
           <NuxtLink
             v-for="lang in paged"
@@ -529,12 +540,17 @@ const ruleSummary = computed(() => describeState(state))
         </div>
 
         <div v-if="pageCount > 1" class="flex justify-center mt-6">
+          <!-- `list` wraps because UPagination's default is a single non-wrapping
+               row: with show-edges and siblings it is ~370px wide, which forced
+               horizontal scroll below 414px. The `ui.list` override is the
+               component's own escape hatch, so no styles are fought. -->
           <UPagination
             v-model:page="currentPage"
             :total="totalItems"
             :items-per-page="PAGE_SIZE"
             :sibling-count="1"
             show-edges
+            :ui="{ list: 'flex flex-wrap items-center justify-center gap-1' }"
           />
         </div>
       </section>

@@ -1,7 +1,14 @@
 <template>
   <div>
     <UApp>
-      <nav class="site-content_header flex items-center gap-1 px-2 pt-2">
+      <!--
+        `flex-wrap` is load-bearing, not cosmetic. The seven nav items measure
+        ~637px in one line; at 375px the row used to force `scrollWidth 637` on
+        a `clientWidth 206` box, which scrolled the whole document sideways.
+        Wrapping keeps every destination reachable without a drawer, and without
+        a JS-only affordance that fails when scripts do not run.
+      -->
+      <nav class="flex flex-wrap items-center gap-1 px-2 pt-2">
         <NuxtLink to="/" class="flex items-center gap-2 px-2 py-1 mr-2" exact-active-class="font-semibold">
           <img
             src="/images/brand/lambdafolio-icon-96.png"
@@ -31,7 +38,7 @@
           Data contract
         </NuxtLink>
       </nav>
-      <main class="site-content">
+      <main>
         <slot />
       </main>
       <!-- Site-wide actions (request, backlog, schema, feed). Separate from the

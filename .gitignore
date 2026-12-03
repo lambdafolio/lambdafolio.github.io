@@ -6,6 +6,17 @@
 .cache
 dist
 
+# Function App deployment staging (scripts/deploy-intake-code.sh writes here)
+build/
+
+# Compiled API output (api/build.mjs). Never commit: it contains the decrypted
+# `.env.production` copy that the build stages for runtime resolution.
+api/dist/
+
+# Scratch space — downloaded credentials land here (e.g. a GitHub App private
+# key). Never commit anything from it; `temp/` must stay empty in the repo.
+temp/
+
 # Node dependencies
 node_modules
 

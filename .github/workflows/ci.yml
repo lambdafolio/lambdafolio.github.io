@@ -46,6 +46,13 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # The API is a separate package with its own lockfile: the root `npm ci`
+      # does not install it. Its gates (`typecheck:api`, `test:api`) and the
+      # deploy workflow's build all need these deps, so they are installed here
+      # rather than being an implicit precondition of a later step.
+      - name: Install API dependencies
+        run: npm --prefix api ci --no-audit --no-fund
+
       # The six gates: fact contract, prose skeleton, taxonomy freshness,
       # Markdown style, spelling, filter algebra.
       - name: Lint
@@ -66,10 +73,19 @@ jobs:
           npm run test:triage
           npm run test:parser
           npm run test:backlog
+          npm run test:api
 
       # Typecheck runs unconditionally. Skipping it for "content-only" PRs would
       # need a changes-detection step, and a skipped check is a check nobody
       # notices has stopped working. It is the slowest step here; that is the
       # cost of it being trustworthy.
+      #
+      # Both projects are checked. `nuxi typecheck` covers `app/` and never sees
+      # `api/` — the intake Function App is a separate TypeScript project with its
+      # own tsconfig and lockfile. Leaving it out meant a PR could break the API
+      # and still pass this gate, which is exactly how the API went untypechecked
+      # before it was converted.
       - name: Typecheck
-        run: npx nuxi typecheck
+        run: |
+          npx nuxi typecheck
+          npm run typecheck:api

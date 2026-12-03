@@ -166,6 +166,33 @@ export default defineNuxtConfig({
 
   css: ['~/assets/css/main.css'],
 
+  // The design is dark-only (ported from a dark-only Jekyll theme), so the
+  // preference is pinned rather than defaulted. Nuxt UI reads these same keys
+  // into its own `appConfig.ui.colorMode` on every page render, which is what
+  // keeps `/` and every collection page on the same class.
+  //
+  // Pinning matters beyond aesthetics: half the markup uses Nuxt UI tokens
+  // (`--ui-bg-elevated`, `--ui-border-accented`) and half uses the brand
+  // tokens in main.css. Leaving it on `system` made a light-mode OS get the
+  // light token set under a dark page background, so `hover:bg-elevated` and
+  // every default UButton/UInput rendered near-white.
+  colorMode: {
+    preference: 'dark',
+    fallback: 'dark'
+  },
+
+  // Palette for Nuxt UI's own scale-based tokens (`--ui-color-primary-*`).
+  // The templates mostly reference `var(--ui-primary)` directly, which is set
+  // in main.css; this covers the few utilities that resolve through the scale.
+  appConfig: {
+    ui: {
+      colors: {
+        primary: 'neutral',
+        neutral: 'neutral'
+      }
+    }
+  },
+
   // Build-time facts for the feed (server/plugins/feed.ts). Private runtime
   // config is a build-time constant here, not an env override: it is derived
   // from the checked-out revision, and the static build bakes it in.

@@ -136,7 +136,8 @@ useSeoMeta({
       <h2 class="text-lg font-semibold mt-6 mb-2">
         Scalar fields
       </h2>
-      <table class="lang-table min-w-0">
+      <div class="overflow-x-auto">
+        <table class="lang-table min-w-0">
         <thead>
           <tr><th>Field</th><th>Type</th><th>Notes</th></tr>
         </thead>
@@ -147,12 +148,14 @@ useSeoMeta({
             <td class="text-sm opacity-75">{{ f.note }}</td>
           </tr>
         </tbody>
-      </table>
+        </table>
+      </div>
 
       <h2 class="text-lg font-semibold mt-6 mb-2">
         Array fields
       </h2>
-      <table class="lang-table min-w-0">
+      <div class="overflow-x-auto">
+        <table class="lang-table min-w-0">
         <thead>
           <tr><th>Field</th><th>Type</th><th>Notes</th></tr>
         </thead>
@@ -163,7 +166,8 @@ useSeoMeta({
             <td class="text-sm opacity-75">{{ f.note }}</td>
           </tr>
         </tbody>
-      </table>
+        </table>
+      </div>
 
       <h2 class="text-lg font-semibold mt-6 mb-2">
         Vocabularies
@@ -208,7 +212,8 @@ useSeoMeta({
         A paradigm has no typing discipline, memory model, or execution
         model; those belong to the languages that adopt it.
       </p>
-      <table class="lang-table min-w-0">
+      <div class="overflow-x-auto">
+        <table class="lang-table min-w-0">
         <thead>
           <tr><th>Field</th><th>Type</th><th>Notes</th></tr>
         </thead>
@@ -219,7 +224,8 @@ useSeoMeta({
             <td class="text-sm opacity-75">{{ f.note }}</td>
           </tr>
         </tbody>
-      </table>
+        </table>
+      </div>
       <p class="text-sm opacity-70 mt-3 mb-2">
         Member languages are <strong>derived</strong> from the languages
         collection at build time — never stored — so the list can never go
@@ -253,7 +259,8 @@ useSeoMeta({
         than a LIKE over a JSON array. Cross-family descent is recorded here as
         a family-to-family <code>derived-from</code> edge.
       </p>
-      <table class="lang-table min-w-0">
+      <div class="overflow-x-auto">
+        <table class="lang-table min-w-0">
         <thead>
           <tr><th>Field</th><th>Type</th><th>Notes</th></tr>
         </thead>
@@ -264,7 +271,8 @@ useSeoMeta({
             <td class="text-sm opacity-75">{{ f.note }}</td>
           </tr>
         </tbody>
-      </table>
+        </table>
+      </div>
       <p class="text-sm opacity-70 mt-3 mb-2">
         Members are <strong>derived</strong> from the languages collection at
         build time — never stored. Each family value has a page:
@@ -297,7 +305,8 @@ useSeoMeta({
         an empty member list is a documented fact, and the page is where the
         tier is defined rather than merely counted.
       </p>
-      <table class="lang-table min-w-0">
+      <div class="overflow-x-auto">
+        <table class="lang-table min-w-0">
         <thead>
           <tr><th>Field</th><th>Type</th><th>Notes</th></tr>
         </thead>
@@ -308,7 +317,8 @@ useSeoMeta({
             <td class="text-sm opacity-75">{{ f.note }}</td>
           </tr>
         </tbody>
-      </table>
+        </table>
+      </div>
       <p class="text-sm opacity-70 mt-3 mb-2">
         Members are <strong>derived</strong> from the languages collection by an
         exact <code>generation</code> equality — never stored. Every tier has a
@@ -339,7 +349,8 @@ useSeoMeta({
         code-group tab labels name the slot, and a concluding
         <code>::note</code> callout states what to notice across the slots.
       </p>
-      <table class="lang-table min-w-0">
+      <div class="overflow-x-auto">
+        <table class="lang-table min-w-0">
         <thead>
           <tr>
             <th>Slot</th>
@@ -356,7 +367,8 @@ useSeoMeta({
             <td><code>{{ s.example }}</code></td>
           </tr>
         </tbody>
-      </table>
+        </table>
+      </div>
     </section>
   </div>
 </template>

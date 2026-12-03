@@ -1,0 +1,45 @@
+{
+  // TypeScript project for the intake Function App.
+  //
+  // Compiled with `tsc` into `api/dist`, which is what ships to Azure. The
+  // runtime only ever executes JavaScript — "TypeScript support" in Functions
+  // means tooling, not a TS interpreter (and Node's type stripping gives you no
+  // type checking at all, so it is not a substitute for this file).
+  //
+  // `rootDir` is the REPOSITORY ROOT, not `api/`, because api/src imports the
+  // shared pipeline from `scripts/`. Compiling from the root preserves the
+  // relative layout, so `../../scripts/parse-submission.js` resolves correctly
+  // in `dist/`. Including the .mjs scripts via `allowJs` copies them alongside.
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["es2023"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+
+    "rootDir": "..",
+    "outDir": "dist",
+
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "exactOptionalPropertyTypes": false,
+
+    "allowJs": true,
+    "checkJs": false,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "sourceMap": true,
+    "declaration": false
+  },
+  "include": [
+    "src/**/*.ts",
+    "../scripts/parse-submission.mjs",
+    "../scripts/triage-report.mjs",
+    "../scripts/lib/triage-checks.mjs",
+    "../scripts/lib/taxonomy-vocab.mjs",
+    "../scripts/lib/slugify.mjs"
+  ],
+  "exclude": ["dist", "node_modules"]
+}

@@ -3,19 +3,39 @@
 
 /*
  * Ported theme tokens from the legacy Jekyll theme (_sass/pl-wiki.scss).
- * Defined on :root so they apply in both color modes (the original Jekyll
- * site was dark-only).
+ * The design is dark-only, so these are registered on the `.dark` token set
+ * and `colorMode.preference` is pinned to 'dark' in nuxt.config.ts.
+ *
+ * They are NOT on `:root`. `:root` and `.dark` both weigh (0,1,0), so a
+ * `:root` override wins over Nuxt UI's `.dark` block on source order alone:
+ * it applied under `.light` too, which is how a light-mode OS ended up with a
+ * black page, light-mode borders and near-white hover fills. Scoping the
+ * overrides to `.dark` is what keeps the two token sets in step.
  */
 :root {
-  --ui-primary: #ccc;
-  --ui-background: #000;
+  /* Page chrome. Deliberately not named `--ui-bg`: that name belongs to Nuxt
+   * UI's token set, and reusing it would silently override the theme. */
+  --page-bg: #000;
   --background-secondary-color: #333;
-  --ui-text: #ccc;
   --link-color: lightblue;
   /* The conventional RSS orange (the feed icon's brand colour). Kept as a
    * token so the subscribe affordance is one definition, not a literal
    * repeated in every template that links the feed. */
   --rss-orange: #ee802f;
+}
+
+.dark {
+  /* Brand overrides of the Nuxt UI dark tokens. `--ui-primary` is used as-is
+   * by `text-primary` / `border-primary` / `bg-primary`; the `--ui-bg` and
+   * `--ui-text` families are what every UButton, UInput, USelect and UBadge
+   * default to, so the brand greys have to reach them too. */
+  --ui-primary: #ccc;
+  --ui-bg: #000;
+  --ui-text: #ccc;
+  --ui-text-highlighted: #fff;
+  --ui-text-toned: #b3b3b3;
+  --ui-text-muted: #999;
+  --ui-text-dimmed: #737373;
 }
 
 html,
@@ -24,7 +44,7 @@ body {
 }
 
 body {
-  background-color: var(--ui-background);
+  background-color: var(--page-bg);
   color: var(--ui-text);
   font-family: "Noto Sans", "Lucida Grande", "Lucida Sans", "Segoe UI", sans-serif;
 }
@@ -39,7 +59,17 @@ a {
   border: 1px solid var(--ui-primary);
   border-collapse: collapse;
   margin: 1em;
-  min-width: 95vw;
+
+  /*
+   * The 95vw floor is a desktop rule: it is what makes the wide comparison and
+   * schema matrices fill the viewport. On a phone it guaranteed overflow on
+   * every page that used it, so it is gated on width instead of applied always.
+   * Tables still cannot shrink below their content — that is what the
+   * `overflow-x-auto` ancestors in the page templates are for.
+   */
+  @media (min-width: 768px) {
+    min-width: 95vw;
+  }
 
   :is(tbody tr:nth-child(odd)) {
     background-color: var(--background-secondary-color);
@@ -55,8 +85,8 @@ a {
 
   th {
     background-color: var(--ui-primary);
-    border: 1px solid var(--ui-background);
-    color: var(--ui-background);
+    border: 1px solid var(--page-bg);
+    color: var(--page-bg);
     position: sticky;
     top: 0;
   }
