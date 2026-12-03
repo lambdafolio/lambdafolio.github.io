@@ -282,6 +282,37 @@ it('the parse step is still restricted to issue events and reparses', async () =
   assert.match(parse, /steps\.reply\.outputs\.action == 'reparse'/)
 })
 
+it('parse-dependent steps require a successful parse, not merely "not skipped"', async () => {
+  // A skipped parse writes NOTHING to its `skip` output, so `!= 'true'` is
+  // satisfied by an empty string. Both steps then ran with no `proposal.json` on
+  // disk and failed. Now that a plain "yes" reaches this job (a confirm, which
+  // does not parse), that would have broken every confirmation.
+  const fs = await import('node:fs')
+  const triage = fs.readFileSync(new URL('../../.github/workflows/triage.yml', import.meta.url), 'utf8')
+
+  for (const step of ['Check proposal', 'Echo back and label']) {
+    const guard = triage.match(new RegExp(`- name: ${step}[\\s\\S]*?\\n        if: (.*)`))?.[1] ?? ''
+    assert.equal(guard.trim(), "steps.parse.outputs.skip == 'false'", `${step} must require a real parse`)
+  }
+})
+
+it('confirmation only promotes an issue that is actually awaiting one', async () => {
+  // The widened gate admits the author's "yes" on any `suggestion` issue,
+  // including ones triage judged non-actionable (`duplicate`, `needs-curator`,
+  // `needs-info`). The confirm step must refuse to queue those rather than
+  // stripping the state label and pretending they were ready.
+  const fs = await import('node:fs')
+  const triage = fs.readFileSync(new URL('../../.github/workflows/triage.yml', import.meta.url), 'utf8')
+  const confirm = triage.match(/- name: Queue on confirmation[\s\S]*?addLabels/)?.[0] ?? ''
+
+  assert.match(confirm, /names\.includes\('confirm-needed'\)/, 'confirmation must require confirm-needed')
+  assert.doesNotMatch(
+    confirm,
+    /removeLabel\(\{[^}]*name: 'needs-info'/,
+    'needs-info must not be silently stripped on the way to queued'
+  )
+})
+
 console.log('reply classification')
 
 it('accepts plain affirmatives', () => {
