@@ -38,10 +38,12 @@
     "labels:sync": "echo \"run the Sync labels workflow (Actions -> Sync labels) to provision labels\"",
     "check:backlog": "node --experimental-strip-types scripts/check-backlog.mts",
     "test:backlog": "node --experimental-strip-types scripts/check-backlog.mts",
-    "test:all": "npm run test:triage && npm run test:parser && npm run test:backlog && npm run test:api",
+    "test:all": "npm run test:triage && npm run test:parser && npm run test:draft && npm run test:backlog && npm run test:api",
     "test:api": "npm --prefix api run test",
     "build:api": "npm --prefix api run build",
-    "typecheck:api": "npm --prefix api run typecheck"
+    "typecheck:api": "npm --prefix api run typecheck",
+    "test:draft": "node scripts/lib/fetch-text.test.mjs && node scripts/lib/draft-pipeline.test.mjs && node scripts/lib/spell-extend.test.mjs",
+    "draft:entry": "dotenvx run -f .env.local -- node scripts/draft-entry.mjs"
   },
   "dependencies": {
     "@nuxt/content": "^3.16.1",
@@ -82,6 +84,7 @@
     "markdownlint": "^0.42.0",
     "markdownlint-cli2": "^0.24.0",
     "nuxt-module-feed": "^1.1.4",
+    "parse5": "^8.1.1",
     "vue-tsc": "3.3.13",
     "yaml": "^2.9.1"
   }

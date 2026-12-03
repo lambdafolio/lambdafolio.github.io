@@ -1,0 +1,210 @@
+# Draft an entry for a queued suggestion, and open it as a PR.
+#
+# This is the executor docs/suggestion-intake-plan.md §6.3 describes: the
+# authoring model and the review gate are unchanged, only the thing that runs them
+# is automated. §15 is explicit that "auto-merged drafting" is NOT built — merge
+# stays manual, and that is the quality guarantee.
+#
+# Two triggers, both deliberate:
+#
+#   workflow_dispatch  the owner asking for a specific issue (the §9c path, minus
+#                      the session). Inputs are an issue number and optional
+#                      sources; without sources the step refuses to draft rather
+#                      than inventing from memory.
+#
+#   issues: labeled    a `queued` suggestion being marked `ready-to-draft`. This is
+#                      a human action on purpose: §6.3 requires one PR per
+#                      priority band so each is reviewable in a sitting, and
+#                      drafting every confirmed issue automatically would defeat
+#                      that. The label IS the approval to spend tokens.
+#
+# GATES run before the PR exists. A draft that fails lint is never opened as a PR,
+# because a `needs-review` label on a failing branch teaches a reviewer to ignore
+# red checks — the same reason `ci.yml` gates `deploy.yml`.
+
+name: Draft entry from suggestion
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: 'Issue number to draft from (a queued suggestion)'
+        required: true
+        type: string
+      additional_sources:
+        description: 'Extra source URLs, one per line (the issue''s own URL is used automatically)'
+        required: false
+        type: string
+  issues:
+    types: [labeled]
+
+# One draft at a time: two runs editing the corpus would race the branch name.
+concurrency:
+  group: draft-entry-${{ github.event.issue.number || inputs.issue }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  draft:
+    # For the label trigger, only the explicit go-ahead. `queued` alone is not
+    # enough — a queue can hold a dozen confirmed requests, and drafting them all
+    # on a schedule is the behaviour §6.3 rules out.
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issues' && github.event.label.name == 'ready-to-draft')
+    runs-on: ubuntu-latest
+    environment:
+      name: azure-prod
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # The model, Brave, and GitHub keys are all inside the committed ciphertext;
+      # `.env.keys` holds the only secret. Same pattern as deploy-intake.yml.
+      - name: Decrypt environment
+        uses: ./.github/actions/decrypt-env
+        with:
+          dotenv-private-key: ${{ secrets.DOTENV_PRIVATE_KEY_PRODUCTION }}
+          environment: production
+
+      # Read the queued issue: its title, body, and the echo comment. The echo is
+      # the snapshot — the body is author-editable, so downstream reads the
+      # comment when one exists (the skill's rule, applied here).
+      - name: Read the suggestion
+        id: read
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE: ${{ github.event.issue.number || inputs.issue }}
+          EXTRA: ${{ inputs.additional_sources }}
+        run: |
+          set -euo pipefail
+
+          STATE=$(gh issue view "$ISSUE" --json state -q .state)
+          if [ "$STATE" != "OPEN" ]; then
+            echo "::error::issue #$ISSUE is not open"; exit 1
+          fi
+
+          gh issue view "$ISSUE" --json body -q .body > .draft/issue-body.txt 2>/dev/null || {
+            mkdir -p .draft; gh issue view "$ISSUE" --json body -q .body > .draft/issue-body.txt
+          }
+          gh issue view "$ISSUE" --json comments -q '.comments[] | select(.author.login | endswith("[bot]")) | .body' \
+            > .draft/echo.txt || true
+
+          # The target row: `re: languages/<slug>` when present, else the issue title.
+          SLUG=$(sed -n 's/^re: languages\/\([a-z0-9-]*\).*/\1/p' .draft/issue-body.txt | head -1)
+          if [ -z "$SLUG" ]; then
+            SLUG=$(gh issue view "$ISSUE" --json title -q .title | sed -E 's/^suggestion: *//' | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/-*$//')
+          fi
+          echo "slug=$SLUG" >> "$GITHUB_OUTPUT"
+
+          # Sources: every http(s) URL in the body or echo, plus anything supplied.
+          # Filtered to primary-looking hosts is NOT this step's job — the drafter
+          # fetches them and reports what failed, which is more honest than a
+          # host allowlist guessing in a shell script.
+          { grep -oE 'https?://[^ )>"]+' .draft/issue-body.txt .draft/echo.txt 2>/dev/null | cut -d: -f2- ; printf '%s\n' "$EXTRA"; } \
+            | sort -u | head -5 > .draft/sources.txt
+
+          echo "sources:"; sed 's/^/  /' .draft/sources.txt
+          if [ ! -s .draft/sources.txt ]; then
+            echo "::warning::no source URL found; the drafter will refuse rather than invent"
+          fi
+
+      - name: Draft
+        id: draft
+        env:
+          ISSUE: ${{ github.event.issue.number || inputs.issue }}
+        run: |
+          set -euo pipefail
+
+          SLUG="${{ steps.read.outputs.slug }}"
+          ARGS=(--slug "$SLUG")
+          while IFS= read -r url; do
+            [ -n "$url" ] && ARGS+=(--source "$url")
+          done < .draft/sources.txt
+
+          node scripts/draft-entry.mjs "${ARGS[@]}" 2>&1 | tee .draft/run.log
+
+          if [ ! -s "content/languages/$SLUG.md" ]; then
+            echo "::error::no entry produced"; exit 1
+          fi
+          if grep -q '^TODO: Write the wiki article' "content/languages/$SLUG.md"; then
+            echo "::error::the entry is still a stub — the drafter declined"; exit 1
+          fi
+
+      # The gates run in CI on the PR as well; running them here means a failing
+      # draft never becomes a review request.
+      - name: Gates
+        run: |
+          set -euo pipefail
+          npm run lint:frontmatter
+          npm run lint:body
+          npm run lint:taxonomy
+          npx markdownlint-cli2 "content/languages/${{ steps.read.outputs.slug }}.md"
+
+      - name: Open a pull request
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE: ${{ github.event.issue.number || inputs.issue }}
+        run: |
+          set -euo pipefail
+
+          SLUG="${{ steps.read.outputs.slug }}"
+          BRANCH="draft/${SLUG}-${ISSUE}"
+
+          git config user.name "lambdafolio-drafter"
+          git config user.email "noreply@lambdafolio.github.io"
+          git checkout -b "$BRANCH"
+          git add "content/languages/$SLUG.md"
+          git commit -m "draft($SLUG): entry proposed from #${ISSUE}
+
+          Generated by scripts/draft-entry.mjs in the draft-entry workflow.
+          Facts were quote-verified against the fetched sources; anything the
+          sources did not state is omitted. Review before merging — merge stays
+          manual by design (docs/suggestion-intake-plan.md §15)."
+          git push -u origin "$BRANCH"
+
+          {
+            echo "Drafted from #${ISSUE}."
+            echo
+            echo "## How this was produced"
+            echo
+            echo '```text'
+            cat .draft/run.log
+            echo '```'
+            echo
+            echo "**Facts are quote-verified**: every value was matched back to a"
+            echo "sentence in the fetched source text, and anything unestablished"
+            echo "was dropped rather than guessed. Features the prose did not"
+            echo "mention were withdrawn from the frontmatter."
+            echo
+            echo "## Review checklist"
+            echo
+            echo '- [ ] The code tour is **syntactically correct** for this language'
+            echo '- [ ] Every trait is supported by a cited source'
+            echo '- [ ] Nothing was invented (compare against the sources above)'
+            echo
+            echo "Closes #${ISSUE} when merged."
+          } > .draft/pr-body.md
+
+          gh pr create \
+            --base master \
+            --head "$BRANCH" \
+            --title "draft(${SLUG}): entry for ${SLUG} (#${ISSUE})" \
+            --body-file .draft/pr-body.md \
+            --label drafted-by-pipeline \
+            --label needs-review
