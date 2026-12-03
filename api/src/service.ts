@@ -48,6 +48,24 @@ function ensureSecrets() {
   secretsLoaded = true
 }
 
+/**
+ * Test seam: declare configuration already loaded.
+ *
+ * The offline checks stub both `fetch` and the model, so they need no real
+ * credential — but without this they still failed, because every call begins
+ * with `ensureSecrets()`, which decrypts the committed `.env.production` and
+ * throws when no private key is present. That made the suite pass on a developer
+ * machine (where `.env.keys` exists) and fail in secret-free PR CI.
+ *
+ * Marking the module as configured is the narrowest seam that keeps the tests
+ * honest about what they cover: they test wiring and policy, never decryption.
+ * Decryption has its own check (`check-env`), which deliberately runs in a
+ * sandbox with no key.
+ */
+export function __useTestConfigForTests(): void {
+  secretsLoaded = true
+}
+
 /** A parsed proposal, as `normalise` produces it. */
 export interface Proposal {
   kind: 'correction' | 'new-entry' | 'unclear'
@@ -229,6 +247,14 @@ export async function confirm(body: unknown): Promise<ConfirmResult> {
   const text = submissionText(body)
   if (!text) throw new BadRequest('Nothing to submit.')
 
+  // The same ceiling as `parse`. Without it this anonymous route is a bypass:
+  // a caller posting straight here sends an arbitrarily long prompt to the
+  // model, while `/api/parse` politely refuses it. The limit is a property of
+  // the submission, not of the endpoint that first sees it.
+  if (text.length > MAX_CHARS) {
+    throw new BadRequest(`That is ${text.length} characters; the limit is ${MAX_CHARS}.`)
+  }
+
   const { report } = await parseText(text)
 
   // Only a clean or curator-deferred proposal may become an issue. A duplicate
@@ -247,7 +273,53 @@ export async function confirm(body: unknown): Promise<ConfirmResult> {
     comment: report.comment
   })
 
+  // Post the echo as a *comment*, not only inside the body.
+  //
+  // The queue consumer (`.github/skills/suggestion-intake/SKILL.md` step 2) reads
+  // the echo comment and explicitly forbids reading the live body: the body is
+  // editable by its author, so it is a scrub-then-rewrite target, while a
+  // service-authored comment is a snapshot the submitter cannot change. Triage
+  // normally posts that comment, but it skips these issues — they arrive already
+  // `queued` and without the `suggestion` label that triggers triage — so the
+  // service has to publish its own or the consumer has nothing to read.
+  await postEcho(issue.number, report.comment)
+
   return { created: true, issue }
+}
+
+/**
+ * Publish the service's own reading of the submission as a comment.
+ *
+ * Best-effort: a failed comment must not fail the submission, because the issue
+ * already exists and the body carries the same text. The failure is logged so it
+ * is visible in the Function App's log rather than silently swallowed.
+ */
+async function postEcho(issueNumber: number, comment: string): Promise<void> {
+  const repo = process.env.GITHUB_REPO
+  if (!repo) {
+    console.warn('[github] no GITHUB_REPO configured; skipped the echo comment')
+    return
+  }
+
+  try {
+    const { token } = await installationToken()
+    const res = await fetch(`https://api.github.com/repos/${repo}/issues/${issueNumber}/comments`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'Content-Type': 'application/json',
+        'User-Agent': 'lambdafolio-intake'
+      },
+      body: JSON.stringify({ body: comment })
+    })
+    if (!res.ok) {
+      console.warn(`[github] could not post the echo comment (${res.status})`)
+    }
+  } catch (err) {
+    console.warn('[github] could not post the echo comment:', err instanceof Error ? err.message : err)
+  }
 }
 
 /**

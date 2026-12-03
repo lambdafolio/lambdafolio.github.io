@@ -11,7 +11,7 @@
  * behaviour is covered by a manual run against the deployed endpoint.
  */
 import assert from 'node:assert/strict'
-import { confirm, parse, BadRequest } from './service.js'
+import { confirm, parse, BadRequest, __useTestConfigForTests } from './service.js'
 
 let passed = 0
 /** Run one assertion, recording pass/fail. The promise is awaited by callers. */
@@ -36,6 +36,8 @@ let createdIssues: Array<{ title: string; body: string; labels: string[] }> = []
 let modelReply: Record<string, unknown> = {}
 let modelCalls = 0
 let githubStatus = 201
+/** Echo comments the service posted: the queue consumer reads these, not the body. */
+let postedComments: string[] = []
 
 /** The slice of `Response` the stubs implement. */
 interface StubResponse {
@@ -71,6 +73,18 @@ const stubFetch: StubFetch = async (url, init) => {
     }
   }
 
+  // The echo comment. Separate from the issue POST above because the queue
+  // consumer requires a comment, and only a stub that distinguishes the two
+  // endpoints can prove the service posts one.
+  if (target.includes('api.github.com') && /\/issues\/\d+\/comments$/.test(target)) {
+    postedComments.push(String(JSON.parse(String(init?.body ?? '{}')).body ?? ''))
+    return {
+      ok: true,
+      status: 201,
+      json: async () => ({ id: 1 })
+    }
+  }
+
   if (target.includes('challenges.cloudflare.com')) {
     return { json: async () => ({ success: true }) }
   }
@@ -89,14 +103,11 @@ process.env.GITHUB_TOKEN = 'test-token'
 /**
  * Force the PAT fallback.
  *
- * Must run AFTER `ensureSecrets()` has decrypted `.env.production`, because that
- * load writes GITHUB_APP_* back into `process.env` and would otherwise make the
- * tests attempt the real App flow — calling api.github.com for an installation,
- * which fails offline and makes the suite depend on ambient credentials.
- *
- * `/api/parse` is called first (below, before any confirm test) precisely to
- * trigger that one-time load; clearing the vars afterwards sticks because
- * `secretsLoaded` caches.
+ * The suite runs with configuration marked loaded (see the seam below), so
+ * `ensureSecrets()` never decrypts anything and `GITHUB_APP_*` are whatever the
+ * ambient environment happens to hold. Clearing them makes the credential path
+ * deterministic: these tests assert on the GitHub *requests* the service makes,
+ * not on which credential signed them.
  */
 function usePatFallback() {
   delete process.env.GITHUB_APP_ID
@@ -105,8 +116,16 @@ function usePatFallback() {
   process.env.GITHUB_TOKEN = 'test-token'
 }
 
+// Declare configuration loaded before anything calls the service. Without this,
+// every call starts by decrypting the committed `.env.production` — which throws
+// in secret-free CI, so the whole suite failed there while passing on a machine
+// that had `.env.keys`.
+__useTestConfigForTests()
+usePatFallback()
+
 function reset() {
   createdIssues = []
+  postedComments = []
   modelCalls = 0
   githubStatus = 201
 }
@@ -173,10 +192,24 @@ await ok('over-long text is rejected before the model is called', async () => {
   assert.equal(modelCalls, 0)
 })
 
-// The parse tests above have triggered `ensureSecrets()`, so the GITHUB_APP_*
-// values are now in `process.env`. Clear them so the confirm tests use the PAT
-// fallback and never reach api.github.com.
-usePatFallback()
+await ok('confirm enforces the same length limit as parse', async () => {
+  // The confirm route is anonymous too, so the ceiling has to live on both:
+  // otherwise a caller skips `/api/parse` and posts an unbounded prompt straight
+  // to the model.
+  reset()
+  await assert.rejects(() => confirm({ text: 'x'.repeat(2001) }), BadRequest)
+  assert.equal(modelCalls, 0, 'the model is never called for an over-long submission')
+  assert.equal(createdIssues.length, 0, 'and no issue is created')
+})
+
+await ok('confirm accepts text at exactly the limit', async () => {
+  reset()
+  modelReply = DUPLICATE
+  // A duplicate verdict is the cheap way to exercise the length gate without
+  // asserting on issue creation; 2000 must not be rejected.
+  const result = await confirm({ text: 'x'.repeat(2000) })
+  assert.equal(result.created, false)
+})
 
 console.log('confirm: only a queueable verdict writes')
 
@@ -239,6 +272,26 @@ await ok('a GitHub rejection surfaces as an error, not a fake success', async ()
   modelReply = CORRECTION
   githubStatus = 422
   await assert.rejects(() => confirm({ text: 'datalog paradigms' }), BadRequest)
+})
+
+await ok('a created issue publishes an echo comment for the queue consumer', async () => {
+  // The intake skill reads the echo *comment* and forbids reading the live body,
+  // because the body is editable by its author. Triage skips these issues (they
+  // arrive already `queued`, without the `suggestion` label), so if the service
+  // does not post the comment the consumer has nothing to read.
+  reset()
+  modelReply = CORRECTION
+  await confirm({ text: 'datalog paradigms are logic and declarative' })
+  assert.equal(postedComments.length, 1, 'exactly one echo comment per created issue')
+  assert.ok(postedComments[0]?.trim().length, 'the echo comment must not be empty')
+})
+
+await ok('no issue means no echo comment', async () => {
+  reset()
+  modelReply = DUPLICATE
+  await confirm({ text: 'Datalog' })
+  assert.equal(createdIssues.length, 0)
+  assert.equal(postedComments.length, 0, 'a duplicate writes nothing to the tracker')
 })
 
 await ok('confirm re-parses instead of trusting a client proposal', async () => {

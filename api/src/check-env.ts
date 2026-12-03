@@ -47,7 +47,14 @@ copyFileSync(join(apiRoot, 'src', 'env-probe.mjs'), join(sandbox, 'src', 'env-pr
 // A copy of the ciphertext with no private key beside it — the Azure case.
 copyFileSync(join(repoRoot, '.env.production'), join(sandbox, '.env.production'))
 // Dependencies only; the point is to isolate `.env.keys`, not to test npm.
-symlinkSync(join(repoRoot, 'node_modules'), join(sandbox, 'node_modules'), 'dir')
+//
+// Linked from the API package, not the repository root: `api/` is an independent
+// package with its own lockfile, and the deploy workflow installs only
+// `api/node_modules`. Linking the root made this symlink dangle there, so the
+// probe could not import `@dotenvx/dotenvx` and the suite died before asserting
+// anything. The API package's own directory is the one that is guaranteed to
+// exist wherever these tests run.
+symlinkSync(join(apiRoot, 'node_modules'), join(sandbox, 'node_modules'), 'dir')
 
 let passed = 0
 function ok(name: string, fn: () => void): void {

@@ -42,7 +42,24 @@ export { WINDOW_MINUTES }
 export interface RateLimitStore {
   getEntity(partitionKey: string, rowKey: string): Promise<Record<string, unknown>>
   upsertEntity(entity: Record<string, unknown>, mode?: 'Merge' | 'Replace'): Promise<void>
+  updateEntity(entity: Record<string, unknown>, mode?: 'Merge' | 'Replace', options?: { etag?: string }): Promise<void>
+  createEntity(entity: Record<string, unknown>): Promise<void>
   createTable(): Promise<void>
+}
+
+/** Conflict from a conditional update: another request changed the row first. */
+function isConflict(err: unknown): boolean {
+  return (err as { statusCode?: number } | null)?.statusCode === 412
+}
+
+/** Precondition failed on create: the row already exists. */
+function isExists(err: unknown): boolean {
+  return (err as { statusCode?: number } | null)?.statusCode === 409
+}
+
+/** Row absent. */
+function isMissing(err: unknown): boolean {
+  return (err as { statusCode?: number } | null)?.statusCode === 404
 }
 
 let client: RateLimitStore | null = null
@@ -115,6 +132,15 @@ function windowKey(now: Date = new Date()): string {
   return `${bucket}`
 }
 
+/**
+ * How many times one check will retry a lost ETag race before giving up.
+ *
+ * Each retry re-reads the row and re-attempts the guarded write, so a caller
+ * competing with a handful of concurrent requests still lands. Running out is
+ * treated as "allow" — see the failure policy at the top of the file.
+ */
+const MAX_ATTEMPTS = 4
+
 /** Outcome of one rate-limit check. */
 export interface RateLimitResult {
   allowed: boolean
@@ -157,32 +183,65 @@ export async function checkRateLimit(
     if (!tableClient) return { allowed: true, remaining: limit, limit, skipped: 'no-storage' as const }
 
     const partitionKey = windowKey()
-    const rowKey = await hashedIp(rawIp)
-    const key = { partitionKey, rowKey }
+    // The scope is part of the key, not just a stored column. Sharing one
+    // counter made five parse attempts exhaust the entire confirm budget, so a
+    // visitor could browse-search their way into being unable to submit — and
+    // every normal parse/confirm pair spent two units of the tighter allowance.
+    const rowKey = `${scope}:${await hashedIp(rawIp)}`
 
-    let count = 0
-    try {
-      const entity = await tableClient.getEntity(partitionKey, rowKey)
-      count = Number((entity as { count?: unknown }).count ?? 0)
-    } catch (err) {
-      // 404 is the normal first-request path, not an error.
-      const status = (err as { statusCode?: number } | null)?.statusCode
-      if (status !== 404) throw err
+    // Atomic increment.
+    //
+    // `Merge` UPDATES properties; it does not add to a number. Reading a count
+    // and writing `count + 1` therefore loses concurrent updates: N requests can
+    // all read 0 and all write 1, so the limiter silently permits far more than
+    // `limit`. Each write is therefore guarded by the ETag we read, which makes
+    // the store reject it (412) if anyone else got there first; on rejection we
+    // re-read and try again.
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      let entity: Record<string, unknown> | null = null
+      try {
+        entity = await tableClient.getEntity(partitionKey, rowKey)
+      } catch (err) {
+        // 404 is the normal first-request path, not an error.
+        if (!isMissing(err)) throw err
+      }
+
+      const current = Number(entity?.['count'] ?? 0)
+      if (current >= limit) {
+        return { allowed: false, remaining: 0, limit }
+      }
+
+      const next = {
+        partitionKey,
+        rowKey,
+        count: current + 1,
+        scope,
+        // Advisory only — the row is partitioned by window, so a stale one is
+        // never read again. Storage lifecycle rules are what actually reap it.
+        expiresAt: Math.floor(Date.now() / 1000) + WINDOW_MINUTES * 180
+      }
+
+      try {
+        if (!entity) {
+          // Conditional create: 409 means a concurrent request created it, so
+          // fall through to another attempt rather than overwriting its count.
+          await tableClient.createEntity(next)
+        } else {
+          // `Merge` keeps us from rewriting fields another writer owns, while
+          // the ETag makes the write conditional on nothing having changed.
+          await tableClient.updateEntity(next, 'Merge', { etag: String(entity['etag'] ?? entity['odata.etag'] ?? '') })
+        }
+        return { allowed: true, remaining: limit - current - 1, limit }
+      } catch (err) {
+        if (isConflict(err) || isExists(err)) continue
+        throw err
+      }
     }
 
-    if (count >= limit) {
-      return { allowed: false, remaining: 0, limit }
-    }
-
-    // `UpdateMode.Merge` keeps concurrent increments additive-ish; exact
-    // accuracy is not required for a spam guard, and a lost update favours the
-    // caller, which is the safer direction.
-    await tableClient.upsertEntity(
-      { ...key, count: count + 1, scope, expiresAt: Math.floor(Date.now() / 1000) + WINDOW_MINUTES * 180 },
-      'Merge'
-    )
-
-    return { allowed: true, remaining: limit - count - 1, limit }
+    // Every attempt lost a race. Allow: the caller was competing, not looping,
+    // and a false refusal costs a legitimate visitor their submission.
+    console.warn('[ratelimit] gave up after contention; allowing request')
+    return { allowed: true, remaining: limit, limit, skipped: 'error' as const }
   } catch (err) {
     const e = err as { message?: string } | null
     console.error('[ratelimit] check failed, allowing request:', e?.message ?? err)

@@ -67,38 +67,85 @@ fi
 # Any other workflow in the repo — including one on a fork — gets a different
 # subject and is refused.
 SUBJECT="repo:${REPO}:environment:${ENVIRONMENT_NAME}"
+CRED_NAME="github-actions-${ENVIRONMENT_NAME}"
 echo "==> federated credential"
 echo "    subject: $SUBJECT"
-az ad app federated-credential delete \
-  --id "$APP_ID" \
-  --federated-credential-id github-actions-"$ENVIRONMENT_NAME" \
-  --only-show-errors 2>/dev/null || true
 
-az ad app federated-credential create \
-  --id "$APP_ID" \
-  --parameters "{
-    \"name\": \"github-actions-${ENVIRONMENT_NAME}\",
-    \"issuer\": \"https://token.actions.githubusercontent.com\",
-    \"subject\": \"${SUBJECT}\",
-    \"audiences\": [\"api://AzureADTokenExchange\"]
-  }" --only-show-errors >/dev/null
-echo "    ok"
+CRED_PARAMS="{
+  \"name\": \"${CRED_NAME}\",
+  \"issuer\": \"https://token.actions.githubusercontent.com\",
+  \"subject\": \"${SUBJECT}\",
+  \"audiences\": [\"api://AzureADTokenExchange\"]
+}"
 
-# Contributor on the resource group only. The template deploys at group scope,
-# so nothing here needs subscription rights — the earlier version granted
-# subscription Contributor purely because the template created its own group.
-echo "==> role assignment (Contributor on $RESOURCE_GROUP)"
-SCOPE="/subscriptions/$SUB_ID/resourceGroups/$RESOURCE_GROUP"
-if az role assignment list --assignee "$SP_ID" --scope "$SCOPE" --query '[].id' -o tsv | grep -q .; then
-  echo "    exists"
+# Upsert rather than delete-then-create.
+#
+# Deleting first leaves a window with no credential at all, and it makes the
+# script's failure mode worse: if the create half fails, a previously working
+# environment has had its trust removed. `update` mutates in place and keeps the
+# credential id stable, so re-running against an existing app is a no-op when
+# nothing changed.
+#
+# Both `update` and `delete` accept the credential *name*, not only its UUID
+# (`az ad app federated-credential --help`, verified against az 2.91.0). The
+# delete is kept as the fallback for the one case update cannot express: a
+# credential that exists with a different shape the API refuses to patch.
+if az ad app federated-credential show \
+      --id "$APP_ID" --federated-credential-id "$CRED_NAME" >/dev/null 2>&1; then
+  if az ad app federated-credential update \
+        --id "$APP_ID" \
+        --federated-credential-id "$CRED_NAME" \
+        --parameters "$CRED_PARAMS" --only-show-errors >/dev/null 2>&1; then
+    echo "    updated: $CRED_NAME"
+  else
+    echo "    update failed; replacing the credential"
+    # Not swallowed: if the delete fails here the create below fails loudly too,
+    # which is preferable to reporting success with no credential in place.
+    az ad app federated-credential delete \
+      --id "$APP_ID" \
+      --federated-credential-id "$CRED_NAME" \
+      --only-show-errors >/dev/null
+    az ad app federated-credential create \
+      --id "$APP_ID" \
+      --parameters "$CRED_PARAMS" --only-show-errors >/dev/null
+    echo "    recreated: $CRED_NAME"
+  fi
 else
-  az role assignment create \
-    --assignee "$SP_ID" \
-    --role Contributor \
-    --scope "$SCOPE" \
-    --only-show-errors >/dev/null
-  echo "    created"
+  az ad app federated-credential create \
+    --id "$APP_ID" \
+    --parameters "$CRED_PARAMS" --only-show-errors >/dev/null
+  echo "    created: $CRED_NAME"
 fi
+
+# Two roles on the resource group only. The template deploys at group scope, so
+# nothing here needs subscription rights.
+#
+# Contributor is NOT sufficient on its own. `.azure/main.bicep` also creates the
+# two role assignments the app's identity needs (blob + table on its storage
+# account), and creating a role assignment requires
+# Microsoft.Authorization/roleAssignments/write — which Contributor excludes. An
+# identity with only Contributor therefore fails the deployment at the role
+# assignment resource, after having successfully created everything else.
+#
+# Role Based Access Control Administrator is the narrowest built-in role that can
+# assign roles, and it is granted only at this resource group. The alternative
+# would be to create the assignments here with the operator's own identity, but
+# that splits infrastructure across two tools and breaks an ordinary re-deploy.
+echo "==> role assignments on $RESOURCE_GROUP"
+SCOPE="/subscriptions/$SUB_ID/resourceGroups/$RESOURCE_GROUP"
+for ROLE in "Contributor" "Role Based Access Control Administrator"; do
+  if az role assignment list --assignee "$SP_ID" --scope "$SCOPE" \
+      --query "[?roleDefinitionName=='$ROLE'].id" -o tsv | grep -q .; then
+    echo "    $ROLE: exists"
+  else
+    az role assignment create \
+      --assignee "$SP_ID" \
+      --role "$ROLE" \
+      --scope "$SCOPE" \
+      --only-show-errors >/dev/null
+    echo "    $ROLE: created"
+  fi
+done
 
 echo
 echo "Set these in the GitHub '${ENVIRONMENT_NAME}' environment:"

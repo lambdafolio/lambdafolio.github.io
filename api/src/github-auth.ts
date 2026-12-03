@@ -43,12 +43,14 @@ function privateKey(): string | null {
 }
 
 /**
- * Base64url-encode a UTF-8 string.
+ * Base64url-encode bytes.
  *
- * The JWT parts are JSON text, so the input is a string; the RSA signature is a
- * Buffer, which callers convert with `.toString('base64')` first.
+ * Takes a Buffer, not a string, because the two inputs differ in kind: the JWT
+ * parts are JSON text (encode the UTF-8 bytes), while the RSA signature is
+ * already raw bytes. Encoding the signature's *base64 text* a second time
+ * produced a 459-character signature that no verifier accepts — GitHub included.
  */
-function base64url(input: string): string {
+function base64url(input: Buffer | string): string {
   return Buffer.from(input)
     .toString('base64')
     .replace(/\+/g, '-')
@@ -73,8 +75,8 @@ function appJwt(appId: string, key: string): string {
 
   const signer = createSign('RSA-SHA256')
   signer.update(`${header}.${payload}`)
-  // `sign` returns a Buffer; base64url only handles strings.
-  const signature = base64url(signer.sign(key).toString('base64'))
+  // `sign` returns the raw signature bytes; base64url takes them as-is.
+  const signature = base64url(signer.sign(key))
 
   return `${header}.${payload}.${signature}`
 }
@@ -149,3 +151,13 @@ export async function installationToken(): Promise<InstallationToken> {
 export function __resetTokenCacheForTests() {
   cached = null
 }
+
+/**
+ * Test seam for the JWT builder.
+ *
+ * Exported so a check can verify the signature against the public half of a
+ * throwaway key. Without this, the double-encoding regression (a 459-character
+ * signature that GitHub rejects) had no offline proof: every other check stubs
+ * `fetch`, so a malformed JWT still looked like a successful auth.
+ */
+export const __appJwtForTests = appJwt

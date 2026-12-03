@@ -180,12 +180,27 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
       appSettings: [
         // Only what `functionAppConfig` cannot express lives here.
         //
-        // No `AzureWebJobsStorage`: Flex derives host storage from the deployment
-        // block above. No `linuxFxVersion` / `WEBSITE_NODE_DEFAULT_VERSION`: the
-        // runtime is `functionAppConfig.runtime`. No `WEBSITE_RUN_FROM_PACKAGE`:
-        // the package is a blob container reference.
-        { name: 'FUNCTIONS_EXTENSION_VERSION', value: '~4' }
-        { name: 'FUNCTIONS_WORKER_RUNTIME', value: 'node' }
+        // No `FUNCTIONS_EXTENSION_VERSION` or `FUNCTIONS_WORKER_RUNTIME`: both
+        // are in the "Flex Consumption plan deprecations" list (functions-app-
+        // settings). The runtime version is managed by the platform and the
+        // worker language is `functionAppConfig.runtime`; setting them can make
+        // Flex reject the app configuration outright.
+        //
+        // No `linuxFxVersion` / `WEBSITE_NODE_DEFAULT_VERSION` (runtime is
+        // `functionAppConfig.runtime`) and no `WEBSITE_RUN_FROM_PACKAGE`
+        // (deployment is a blob container reference).
+
+        // Host storage.
+        //
+        // `functionAppConfig.deployment.storage` configures the *package*
+        // container; it does not tell the host where to put its own state (keys,
+        // timer bookkeeping, durable history, checkpoints). Without a host
+        // storage connection the app provisions with none and fails at startup.
+        // Identity-based, so no account key is stored in an app setting; the blob
+        // role assignment below covers it. `__accountName` is the only form of
+        // this connection that must not be used for other settings.
+        { name: 'AzureWebJobsStorage__accountName', value: storage.name }
+        { name: 'AzureWebJobsStorage__credential', value: 'managedidentity' }
         {
           // The ONLY secret the app holds. dotenvx uses it at startup to decrypt
           // the committed .env.production ciphertext, where OLLAMA_API_KEY lives.
@@ -209,10 +224,17 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
   }
 }
 
-// Roles the app's identity needs:
-//   - blob:  read the deployment package (functionAppConfig.deployment)
-//   - table: the rate limiter's counters
-// Scoped to the storage account, not the subscription.
+// Roles the app's identity needs, all scoped to the storage account rather than
+// the subscription:
+//
+//   blob  — read the deployment package (functionAppConfig.deployment) AND read
+//           and write the host's own blobs (AzureWebJobsStorage)
+//   table — the rate limiter's counters, and the host's own table state
+//
+// The template creates these, so the deploying identity must be able to write
+// role assignments. `scripts/bootstrap-intake-oidc.sh` therefore grants
+// Role Based Access Control Administrator — not just Contributor, which cannot
+// assign roles.
 resource blobRoleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(storage.id, app.id, 'blob')
   scope: storage

@@ -35,6 +35,29 @@ on:
       - 'api/**'
       - '.azure/**'
       - '.github/workflows/deploy-intake.yml'
+      - '.github/actions/decrypt-env/**'
+      # The package embeds these, so a change to any of them changes the
+      # deployed behaviour and must trigger a redeploy:
+      #
+      #   content/languages/**      the corpus the parser resolves against
+      #   scripts/**                the shared parser and rulebook
+      #   content.config.ts         the collection schema
+      #   app/utils/taxonomy.ts     vocabulary membership
+      #   app/utils/slugify.ts      slug rules
+      #   app/data/taxonomy.generated.ts
+      #   .env.production           ciphertext (a key rotation)
+      #
+      # Without these, adding a language left the API answering "new entry" for
+      # a name the corpus already had, and a parser fix or key rotation could sit
+      # undeployed indefinitely. See the `files` list in api/build.mjs — this
+      # filter has to cover exactly those inputs.
+      - 'content/languages/**'
+      - 'content.config.ts'
+      - 'scripts/**'
+      - 'app/utils/taxonomy.ts'
+      - 'app/utils/slugify.ts'
+      - 'app/data/taxonomy.generated.ts'
+      - '.env.production'
   # Reusable, so the site's own deploy can call it after merging a change that
   # touches the API — the two artifacts are deployed by one ordered pipeline
   # instead of two racing ones.
@@ -60,7 +83,7 @@ jobs:
     environment:
       name: azure-prod
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Provides AZURE_OIDC_CLIENT_ID / _TENANT_ID / _SUBSCRIPTION_ID and
       # DOTENV_PRIVATE_KEY_PRODUCTION, and decrypts .env.production into
@@ -72,7 +95,7 @@ jobs:
           environment: production
 
       - name: Azure login (OIDC)
-        uses: azure/login@v2
+        uses: azure/login@v3
         with:
           client-id: ${{ env.AZURE_OIDC_CLIENT_ID }}
           tenant-id: ${{ env.AZURE_OIDC_TENANT_ID }}
@@ -115,7 +138,7 @@ jobs:
       # `package.json` (whose `main` points into `api/src/functions`) have to sit
       # at the package root, which is where the Functions host looks for them.
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           # Matches `nodeVersion` in .azure/main.bicep. The build runs on the same
           # major the app runs on, so a syntax or API difference shows up here
@@ -153,39 +176,37 @@ jobs:
           cp -r build/deps/node_modules/. api/dist/node_modules/
           rm -rf build/deps
           echo "==> modules: $(find api/dist/node_modules -maxdepth 1 -mindepth 1 | wc -l)"
-          # host.json sits at the package root beside the compiled functions.
-          cp api/host.json api/dist/host.json
+          # `package.json` and `host.json` are staged by api/build.mjs, which owns
+          # the "dist is a runnable package" contract. Copying them here as well
+          # was where they went missing: the manifest was never in the zip at all,
+          # so the worker had no `main` and every route 404'd.
+          test -f api/dist/package.json || { echo "api/dist/package.json missing"; exit 1; }
+          test -f api/dist/host.json || { echo "api/dist/host.json missing"; exit 1; }
           (cd api/dist && zip -qr "$OLDPWD/build/intake.zip" .)
           ls -lh build/intake.zip
 
       - name: Deploy code
-        # Flex Consumption has no `config-zip`: the app reads its package from the
-        # blob container that `functionAppConfig.deployment` points at, using its
-        # own managed identity. So the upload is a plain PUT with a SAS, and no
-        # publishing credentials are involved.
-        env:
-          STORAGE_ACCOUNT: lambdafolioprodsa
+        # Package deployment (the platform API it calls is `OneDeploy`) is the
+        # ONLY code-deployment technology Flex Consumption supports. It does not
+        # support ZIP push, external package URL, source control, or local Git —
+        # see the deployment-technology availability table. A plain blob PUT plus
+        # a restart therefore deploys nothing: the app keeps whatever package the
+        # platform last recorded, and a fresh app stays undeployed while the
+        # restart cheerfully returns 200.
+        #
+        # Push tools also do not write to the deployment container directly; they
+        # hand the package to the app's deployment endpoint, which validates it,
+        # stores it in the container, and records it as the active package.
+        # `az functionapp deploy` does exactly that and waits for the operation.
         run: |
           set -euo pipefail
-          BLOB="intake-${GITHUB_RUN_NUMBER}.zip"
-          EXPIRY=$(date -u -d '+1 day' +%Y-%m-%dT%H:%M:%SZ)
-          START=$(date -u -d '-1 hour' +%Y-%m-%dT%H:%M:%SZ)
-
-          SAS=$(az rest --method post \
-            --url "https://management.azure.com/subscriptions/${{ env.AZURE_OIDC_SUBSCRIPTION_ID }}/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.Storage/storageAccounts/$STORAGE_ACCOUNT/listServiceSas?api-version=2023-05-01" \
-            --body "{\"canonicalizedResource\":\"/blob/$STORAGE_ACCOUNT/packages\",\"signedResource\":\"c\",\"signedPermission\":\"rwlc\",\"signedProtocol\":\"https\",\"signedVersion\":\"2023-05-01\",\"signedExpiry\":\"$EXPIRY\",\"signedStart\":\"$START\"}" \
-            --headers 'Content-Type=application/json' \
-            --query serviceSasToken -o tsv)
-
-          URL="https://$STORAGE_ACCOUNT.blob.core.windows.net/packages/$BLOB?$SAS"
-          CODE=$(curl -sS -X PUT "$URL" -H 'x-ms-blob-type: BlockBlob' \
-            -H 'Content-Type: application/zip' --data-binary @build/intake.zip \
-            -o /tmp/put.out -w '%{http_code}')
-          echo "upload: $CODE"
-          if [ "$CODE" != "201" ]; then cat /tmp/put.out; exit 1; fi
-
-          az rest --method post \
-            --url "https://management.azure.com/subscriptions/${{ env.AZURE_OIDC_SUBSCRIPTION_ID }}/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.Web/sites/$FUNCTION_APP_NAME/restart?api-version=2024-04-01" -o none
+          az functionapp deploy \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "$FUNCTION_APP_NAME" \
+            --src-path build/intake.zip \
+            --type zip \
+            --restart true \
+            --timeout 600000
 
       - name: Smoke test
         # Three checks, each proving a different layer. A deploy that returns 200

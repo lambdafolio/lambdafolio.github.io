@@ -2,9 +2,13 @@
 # Deploy the intake infrastructure, pulling secrets from their real homes.
 #
 # Local convenience only — CI uses .github/workflows/deploy-intake.yml, which
-# gets the same values from the azure-prod environment. Kept as a script rather
-# than a one-liner because both secrets must not appear on a command line (they
-# would land in shell history and in `ps`).
+# gets the same values from the azure-prod environment.
+#
+# Secrets are passed through a mode-0600 parameters file that is deleted on exit,
+# never as `name=value` arguments. An earlier version put them in the `az`
+# command line, which exposes them to `ps` and /proc/<pid>/cmdline for the life
+# of the process — the precise disclosure this script's own header claimed to
+# prevent. Shell variables do not help: they avoid history, not argv.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -36,16 +40,41 @@ if [ -z "$APP_ID" ] || [ -z "$APP_KEY" ]; then
   echo "error: GITHUB_APP_ID / GITHUB_APP_PRIVATE_KEY missing from .env.production." >&2
   exit 1
 fi
+
+# Build the parameters file. Written with a 0600 umask *before* any secret is
+# written into it, so it is never briefly world-readable, and removed by the
+# EXIT trap whatever happens — including a failed deployment.
+PARAMS_FILE=$(mktemp "${TMPDIR:-/tmp}/intake-params.XXXXXX.json")
+cleanup() { rm -f "$PARAMS_FILE"; }
+trap cleanup EXIT INT TERM
+
+(
+  umask 077
+  # The values are JSON-escaped by node rather than by sed: a PEM key contains
+  # real newlines, which are invalid raw inside a JSON string.
+  PARAMS_FILE="$PARAMS_FILE" KEY="$KEY" APP_ID="$APP_ID" APP_KEY="$APP_KEY" APP_OWNER="$APP_OWNER" \
+    node -e '
+      const fs = require("node:fs")
+      const params = {
+        baseName: "lambdafolio",
+        environment: "prod",
+        dotenvPrivateKeyProduction: process.env.KEY,
+        githubAppId: process.env.APP_ID,
+        githubAppPrivateKey: process.env.APP_KEY,
+        githubAppInstallationOwner: process.env.APP_OWNER
+      }
+      const wrapped = { parameters: Object.fromEntries(
+        Object.entries(params).map(([k, v]) => [k, { value: v }])
+      ) }
+      fs.writeFileSync(process.env.PARAMS_FILE, JSON.stringify(wrapped, null, 2), { mode: 0o600 })
+    '
+)
+chmod 600 "$PARAMS_FILE"
+
 echo "==> deploying to $RESOURCE_GROUP"
 az deployment group create \
   --name "$DEPLOYMENT_NAME" \
   --resource-group "$RESOURCE_GROUP" \
   --template-file .azure/main.bicep \
-  --parameters \
-    baseName=lambdafolio \
-    environment=prod \
-    "dotenvPrivateKeyProduction=$KEY" \
-    "githubAppId=$APP_ID" \
-    "githubAppPrivateKey=$APP_KEY" \
-    "githubAppInstallationOwner=$APP_OWNER" \
+  --parameters "@$PARAMS_FILE" \
   --query 'properties.outputs' -o json
