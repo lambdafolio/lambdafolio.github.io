@@ -18,7 +18,7 @@ features:
 ---
 ## Overview
 
-Verus is a tool for statically verifying that Rust code satisfies user-written specifications for all possible executions, using SMT solvers instead of run-time checks. It exists to verify full functional correctness of low-level systems code while building on Rust's syntax, type system, and borrowing.
+Verus is a tool for statically verifying that [Rust](/languages/rust) code satisfies user-written specifications for all possible executions, using SMT solvers instead of run-time checks. It exists to verify full functional correctness of low-level systems code while building on Rust's syntax, type system, and borrowing.
 
 ## Code
 
@@ -83,17 +83,17 @@ fn inc(x: u32) -> (y: u32)
 ::
 
 ::note
-Across the slots, `verus!` hosts Rust-syntax specifications, `spec fn` defines pure terms, `requires`/`ensures` contract executable code, `forall`/`exists` quantify properties, and recursive `proof fn` with `decreases` carries induction.
+The `combinations` and `abstractions` tabs are **fragments**: each belongs inside a `verus! { … }` block with `use vstd::prelude::*;` above it, as the [Verus macro guide](https://github.com/verus-lang/verus/blob/main/source/docs/guide/src/verus_macro.md) shows. Within that shape, `spec fn` defines pure terms, `requires`/`ensures` contract executable code, `forall`/`exists` quantify properties, and a recursive `proof fn` with `decreases` carries induction.
 ::
 
 ## Distinctive traits
 
-- `spec fn` writes pure mathematical specifications in Rust syntax, so specifications and proofs type-check with Rust's checker.
-- `requires` and `ensures` state pre- and postconditions; Verus checks calls and returns statically for all executions.
+- [`spec fn`](https://verus-lang.github.io/verus/guide/spec.html) writes pure mathematical specifications in Rust syntax, so specifications and proofs type-check with Rust's checker.
+- [`requires`/`ensures`](https://verus-lang.github.io/verus/guide/spec.html) state pre- and postconditions; Verus checks calls and returns statically for all executions.
 - `forall` and `exists` express quantified properties; the SMT solver discharges many goals, leaving induction and complex proofs to `proof fn` code.
 - `decreases` supports termination and inductive proofs; a recursive `proof fn` mirrors an induction hypothesis for the SMT solver.
 - `verus!` macro introduces specification and proof syntax while executable bodies remain a subset of Rust; unsupported Rust features are out of scope.
-- `verusfmt` formats Verus code automatically, keeping specifications and proofs consistently laid out across a codebase.
+- [`verusfmt`](https://github.com/verus-lang/verusfmt) formats Verus code automatically, keeping specifications and proofs consistently laid out across a codebase.
 
 ## Status
 

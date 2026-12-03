@@ -29,12 +29,27 @@
  * to un-match them.
  */
 import { parse } from 'parse5'
+import { assertPublicUrl } from './public-url.mjs'
 
-/** Pages larger than this are truncated. Keeps one source from eating the window. */
+/** Characters of extracted text kept. Keeps one source from eating the window. */
 const MAX_TEXT = 24000
+
+/**
+ * Bytes of response body accepted *while streaming*.
+ *
+ * Reviewers caught that `MAX_TEXT` bounded only the final string: the whole body
+ * was buffered, then parsed into a tree, and only afterwards truncated — so a
+ * hostile 500 MB page exhausted memory before any limit applied. This bound is
+ * checked per chunk and cancels the response, so nothing oversized ever reaches
+ * `parse5`.
+ */
+const MAX_BYTES = 2_000_000
 
 /** Per-request ceiling. A source that has not answered in this long is skipped. */
 const TIMEOUT_MS = 15000
+
+/** Redirect hops followed, each validated before the request is made. */
+const MAX_REDIRECTS = 5
 
 const UA = 'lambdafolio-intake/1.0 (+https://lambdafolio.github.io; drafting pipeline)'
 
@@ -71,8 +86,13 @@ function walk(node, out, depth = 0) {
 
   // `#text` nodes carry the content; everything else is structure.
   if (node.nodeName === '#text') {
+    // Whitespace-only nodes are KEPT. `<b>static</b> <i>typing</i>` has exactly
+    // one space between the words, and it lives in such a node — trimming it
+    // produced `statictyping`, which then failed quote verification against a
+    // source that said "static typing". Line normalisation collapses runs later,
+    // so keeping them costs nothing.
     const value = node.value ?? ''
-    if (value.trim()) out.push({ text: value, block: false })
+    if (value) out.push({ text: value, block: false })
     return
   }
 
@@ -105,17 +125,32 @@ function walk(node, out, depth = 0) {
  * question. Falling back to `<body>` keeps pages that declare neither working.
  */
 function contentRoot(document) {
+  let main = null
+  let roleMain = null
+  let article = null
+
+  // Breadth-first, but **skipping chrome subtrees** — an `<article>` card in a
+  // sidebar appears before the real `<main>` in source order, and taking the first
+  // one found replaced the entire evidence corpus with a teaser. The walker skips
+  // those subtrees when reading, so discovery has to agree with it.
   const stack = [document]
   while (stack.length) {
     const node = stack.shift()
     for (const child of node.childNodes ?? []) {
       const tag = (child.tagName ?? '').toLowerCase()
-      if (tag === 'main' || tag === 'article') return child
-      if (child.attrs?.some(a => a.name === 'role' && a.value === 'main')) return child
+      if (SKIP_TAGS.has(tag)) continue
+
+      if (child.attrs?.some(a => a.name === 'role' && a.value === 'main') && !roleMain) roleMain = child
+      if (tag === 'main' && !main) main = child
+      // `<article>` is a FALLBACK only: a page can contain many, and one of them
+      // being first in the document does not make it the page's subject.
+      if (tag === 'article' && !article) article = child
+
       if (child.childNodes?.length) stack.push(child)
     }
   }
-  return document
+
+  return main ?? roleMain ?? article ?? document
 }
 
 /**
@@ -159,48 +194,108 @@ export function htmlToText(html) {
  * nothing at all, while one that reports the failure can still draft from the
  * two that worked — and say so.
  */
-export async function fetchText(url) {
+/**
+ * Read a response body with a byte ceiling, cancelling past it.
+ *
+ * Returns `{ text, bytes, truncated }`. Oversized bodies are cut and reported
+ * rather than buffered whole — the caller turns `truncated` into a warning, so a
+ * page that was cut is visibly different from one that was read in full.
+ */
+async function readCapped(res, limit) {
+  if (!res.body) return { text: await res.text(), bytes: 0, truncated: false }
+
+  const reader = res.body.getReader()
+  const chunks = []
+  let bytes = 0
+  let truncated = false
+
   try {
-    // `AbortSignal.timeout` is the platform's own timeout (Node 18+, and this runs
-    // on 26). The hand-rolled controller + setTimeout worked, but it needed a
-    // `finally { clearTimeout }` that was easy to forget in a new branch, and it
-    // could not be composed with another signal.
-    const res = await fetch(url, {
-      redirect: 'follow',
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-      headers: { 'user-agent': UA, accept: 'text/html,application/xhtml+xml,*/*' }
-    })
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      bytes += value.byteLength
+      if (bytes > limit) {
+        // Keep the part already read — a truncated page is still evidence for the
+        // facts it contains — and stop pulling. Cancelling frees the connection.
+        chunks.push(value.subarray(0, Math.max(0, limit - (bytes - value.byteLength))))
+        truncated = true
+        await reader.cancel().catch(() => {})
+        break
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock?.()
+  }
+
+  const buffer = Buffer.concat(chunks.map(c => Buffer.from(c)))
+  return { text: buffer.toString('utf8'), bytes, truncated }
+}
+
+/**
+ * Fetch one URL, following redirects *manually* so each hop can be validated.
+ *
+ * `redirect: 'follow'` would let a public URL bounce to `169.254.169.254` without
+ * this code ever seeing the destination. Node's `fetch` exposes no hook into that
+ * decision, so hops are followed here.
+ */
+export async function fetchText(url, { validate = assertPublicUrl } = {}) {
+  let current = url
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const verdict = await validate(current)
+    if (!verdict.ok) {
+      // A refused destination is definitive: it is not evidence, and retrying
+      // somewhere else is the submitter's problem, not a transient failure.
+      return { ok: false, url, reason: `blocked:${verdict.reason}`, definitive: true }
+    }
+
+    let res
+    try {
+      res = await fetch(current, {
+        // Manual: see above. `follow` is what made the redirect a bypass.
+        redirect: 'manual',
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+        headers: { 'user-agent': UA, accept: 'text/html,application/xhtml+xml,*/*' }
+      })
+    } catch (err) {
+      const name = err?.name ?? ''
+      const reason = name === 'TimeoutError' || name === 'AbortError' ? 'timeout' : 'unreachable'
+      return { ok: false, url, reason, definitive: false }
+    }
+
+    // Follow a redirect: the `Location` becomes the next candidate, and the loop
+    // validates it before any request is made to it.
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location')
+      if (!location) return { ok: false, url, reason: `redirect-${res.status}-no-location`, definitive: true }
+      current = new URL(location, current).href
+      continue
+    }
 
     if (!res.ok) {
-      // 404/410 is definitive: the URL is wrong and the model must not be told
-      // otherwise. 403/5xx may be bot-blocking or a bad day, so they are not.
       const definitive = res.status === 404 || res.status === 410
       return { ok: false, url, reason: `http-${res.status}`, definitive }
     }
 
     const contentType = res.headers.get('content-type') ?? ''
     if (!/text\/html|text\/plain|application\/xhtml/.test(contentType)) {
-      // A PDF or an image cannot be read as text. Reporting it as unavailable is
-      // honest; pretending it was read is how a fabricated fact gets a citation.
       return { ok: false, url, reason: `unsupported-${contentType.split(';')[0] || 'unknown'}`, definitive: true }
     }
 
-    const body = await res.text()
+    const { text: body, truncated: cut } = await readCapped(res, MAX_BYTES)
     const text = contentType.includes('text/plain') ? body.trim() : htmlToText(body)
-    const truncated = text.length > MAX_TEXT
+    const truncated = cut || text.length > MAX_TEXT
 
     return {
       ok: true,
       url,
-      finalUrl: res.url,
+      finalUrl: current,
       text: truncated ? text.slice(0, MAX_TEXT) : text,
       truncated
     }
-  } catch (err) {
-    // `TimeoutError` is what `AbortSignal.timeout` raises; a bare `AbortError`
-    // would mean something else aborted, which is still a local failure.
-    const name = err?.name ?? ''
-    const reason = name === 'TimeoutError' || name === 'AbortError' ? 'timeout' : 'unreachable'
-    return { ok: false, url, reason, definitive: false }
   }
+
+  return { ok: false, url, reason: 'too-many-redirects', definitive: true }
 }

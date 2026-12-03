@@ -28,6 +28,7 @@
  */
 
 import { AXIS_VOCAB, loadVocab } from './taxonomy-vocab.mjs'
+import { featureWitnessed } from './feature-witness.mjs'
 
 /** The Ollama Cloud chat endpoint, shared with the intake parser. */
 const OLLAMA_URL = 'https://ollama.com/api/chat'
@@ -107,29 +108,145 @@ async function callModel({ system, user, temperature = 0, seed }) {
   }
 }
 
-/** Normalise for quote matching: case, whitespace, and typographic punctuation. */
+/** Normalise for quote matching: case, whitespace, and *equivalent* typography. */
+
+/**
+ * The words a value may legitimately be stated as in prose.
+ *
+ * A quote proves the sentence exists; it does *not* prove the sentence says what
+ * the fact claims. Reviewers caught the difference with an example from this
+ * repo's own test: `typing: static` accepted on the strength of "Koka is a
+ * functional language" — a sentence that says nothing about typing.
+ *
+ * So each value must be **supported**: one of its surface forms has to appear in
+ * the quote itself. That is deterministic and cheap, and it turns "the model found
+ * a sentence" into "the model found a sentence *about this*".
+ *
+ * The map is deliberately explicit rather than inferred. An alias list that is
+ * wrong in the permissive direction lets a value through on a quote that does not
+ * mention it; missing an alias rejects a good fact, which is the safe direction.
+ */
+const VALUE_SURFACE_FORMS = {
+  // Typing.
+  static: ['static', 'statically typed', 'static typing', 'type-checked at compile'],
+  dynamic: ['dynamic', 'dynamically typed', 'dynamic typing', 'checked at run'],
+  gradual: ['gradual', 'gradually typed', 'optional typing'],
+  untyped: ['untyped', 'no type system', 'untyped lambda'],
+
+  // Status.
+  active: ['active', 'actively developed', 'under development', 'ongoing', 'maintained'],
+  experimental: ['experimental', 'research language', 'prototype'],
+  dormant: ['dormant', 'inactive', 'no longer developed', 'unmaintained'],
+  historical: ['historical', 'historic', 'no longer used', 'superseded'],
+
+  // Kind.
+  language: ['language', 'programming language'],
+  dialect: ['dialect'],
+  notation: ['notation'],
+  standard: ['standard', 'specification'],
+
+  // Memory management — the words a source would actually use.
+  manual: ['manual', 'manually managed', 'malloc', 'free(', 'new/delete', 'malloc/free'],
+  gc: ['garbage collect', 'garbage-collect', 'garbage collector', 'gc'],
+  'conservative-gc': ['conservative garbage collect', 'boehm'],
+  'moving-gc': ['moving garbage collect', 'compacting'],
+  'generational-gc': ['generational'],
+  arc: ['reference count', 'reference-count', 'arc'],
+  'borrow-checker': ['borrow check', 'borrow-check', 'ownership'],
+  ownership: ['ownership', 'move semantics', 'affine'],
+  arena: ['arena'],
+  'compile-time': ['compile-time', 'compile time', 'static allocation'],
+
+  // Execution.
+  interpreted: ['interpret', 'interpreter'],
+  'ahead-of-time': ['ahead-of-time', 'ahead of time', 'aot', 'compile to'],
+  jit: ['jit', 'just-in-time', 'just in time'],
+  bytecode: ['bytecode', 'byte code'],
+  native: ['native', 'machine code', 'compiles to'],
+  vm: ['virtual machine', 'vm'],
+  transpiled: ['transpil', 'source-to-source'],
+  sandboxed: ['sandbox', 'sandboxed'],
+
+  // Concurrency.
+  actors: ['actor'],
+  'async/await': ['async', 'await'],
+  channels: ['channel', 'chan '],
+  coroutines: ['coroutine'],
+  'data-parallel': ['data parallel', 'data-parallel', 'simd'],
+  'fork/join': ['fork/join', 'fork-join', 'fork join'],
+  'green-threads': ['green thread', 'green-thread'],
+  isolation: ['isolat'],
+  'kernel-threads': ['kernel thread', 'os thread', 'native thread'],
+  par: ['parallel', 'par '],
+  'software-transactional-memory': ['transactional memory', 'stm'],
+  tasks: ['task']
+}
+
+/** Values that are too generic to demand their own word in the quote. */
+const GENERIC_VALUES = new Set(['language', 'active', 'imperative'])
+
+/** Normalise for quote matching: case, whitespace, and *equivalent* typography. */
 function normaliseForMatch(s) {
   return String(s)
     .toLowerCase()
-    .replace(/[\u2018\u2019]/g, "'")
-    .replace(/[\u201c\u201d]/g, '"')
-    .replace(/[\u2013\u2014]/g, '-')
-    .replace(/[^a-z0-9]+/g, ' ')
+    // Only variants that a renderer produces for the same character are folded.
+    // Punctuation is otherwise PRESERVED: collapsing `.` and `-` to nothing made
+    // "Version 1.2 shipped" match "Version 1-2 shipped", which are different
+    // claims and the exact thing the quote check exists to reject.
+    .replace(/[\u2018\u2019\u201b]/g, "'")
+    .replace(/[\u201c\u201d\u201f]/g, '"')
+    .replace(/[\u2013\u2014\u2212]/g, '-')
+    .replace(/[\u00a0\u2007\u2009\u202f]/g, ' ')
+    .replace(/\s+/g, ' ')
     .trim()
 }
 
 /**
- * Whether `quote` appears in the source text.
+ * Whether `quote` appears verbatim in one of the fetched texts.
  *
- * Both sides are normalised before comparison, because markup-to-text conversion
- * and HTML entities change punctuation in ways that do not change meaning. A
- * *near* match would not be safe — a quote that is not in the text is not
+ * A *near* match would not be safe — a quote that is not in the text is not
  * evidence — so this is a containment test, not a similarity score.
+ *
+ * A non-string quote is refused outright. `normaliseForMatch(undefined)` yields
+ * the string "undefined", which a source discussing undefined behaviour would
+ * happily satisfy.
  */
 export function quoteIsInSources(quote, texts) {
+  if (typeof quote !== 'string') return false
   const needle = normaliseForMatch(quote)
   if (needle.length < 8) return false // too short to be evidence of anything
   return texts.some(t => normaliseForMatch(t).includes(needle))
+}
+
+/**
+ * Whether `quote` actually supports `value`.
+ *
+ * Two things are checked, and both must hold:
+ *
+ *   1. the value (or one of its surface forms) appears in the quote; and
+ *   2. the quote is a real sentence from the source — checked separately by the
+ *      caller via `quoteIsInSources`.
+ *
+ * Values with no entry in the map are supported only by their own literal text,
+ * which is the conservative default: if this module does not know how a value is
+ * phrased, it requires the value's own spelling.
+ */
+export function quoteSupportsValue(value, quote) {
+  const hay = String(quote ?? '').toLowerCase()
+  if (!hay.trim()) return false
+
+  const needle = String(value ?? '').trim().toLowerCase()
+  if (!needle) return false
+
+  // A generic value carries no claim of its own, so the quote's existence is the
+  // whole evidence. Demanding the word "language" in every sentence would reject
+  // most correct facts.
+  if (GENERIC_VALUES.has(needle)) return true
+
+  if (hay.includes(needle)) return true
+
+  const forms = VALUE_SURFACE_FORMS[needle] ?? []
+  return forms.some(form => hay.includes(form))
 }
 
 const FACTS_SYSTEM = `You extract structured facts about a programming language from supplied source text.
@@ -150,8 +267,10 @@ Allowed fields and value shapes:
   features      array of lowercase-kebab feature tags (free-form)
 
 RULES:
-1. The "quote" MUST be copied character-for-character from the source text. It is
-   checked against that text and a fact whose quote is not found is DISCARDED.
+1. The "quote" MUST be copied character-for-character from the source text, and it
+   MUST be the sentence that states THIS value. A quote that merely mentions the
+   language is not evidence for its typing, year, or memory model: the value is
+   checked against the quote, and a mismatch DISCARDS the fact.
 2. If the source does not state a fact, omit it entirely. Never infer a value
    from the language's reputation, name, or your own knowledge.
 3. Every vocabulary value must be spelled exactly as in the supplied lists.
@@ -215,9 +334,23 @@ export async function extractFacts({ name, sources, call = callModel }) {
       continue
     }
 
-    const checked = validateValue(field, fact?.value)
+    // And the quote must be *about* the value. A sentence that merely mentions the
+    // language proves nothing about its typing — see `quoteSupportsValue`.
+    const values = Array.isArray(fact?.value) ? fact.value : [fact?.value]
+    const unsupported = values.filter(v => !quoteSupportsValue(v, fact?.quote))
+    if (unsupported.length === values.length) {
+      dropped.push({ field, value: fact?.value, reason: 'quote-does-not-support-value' })
+      continue
+    }
+
+    // A list keeps only the terms the quote speaks to; a scalar is all-or-nothing.
+    const supportedValue = Array.isArray(fact?.value)
+      ? fact.value.filter(v => quoteSupportsValue(v, fact?.quote))
+      : fact?.value
+
+    const checked = validateValue(field, supportedValue)
     if (!checked.ok) {
-      dropped.push({ field, value: fact?.value, reason: checked.reason })
+      dropped.push({ field, value: supportedValue, reason: checked.reason })
       continue
     }
 
@@ -232,7 +365,7 @@ export async function extractFacts({ name, sources, call = callModel }) {
     }
   }
 
-  return { facts, dropped, modelCalls: 1 }
+  return { facts, dropped, modelCalls: 1, raw: raw?.facts ?? [] }
 }
 
 /** Validate one value against its field's type, enum, or axis vocabulary. */
@@ -398,17 +531,15 @@ export function trimToCap(text, cap) {
  * `lint-body` warns on an unwitnessed feature because a tag is a claim the entry
  * does not keep. The pipeline cannot make the prose cover it, so it removes the
  * claim instead — the honest direction, and the entry stays a correct row.
+ *
+ * The *test* is imported, not reimplemented. An earlier version had its own
+ * segment matcher that dropped `regex` for prose saying "regular expressions",
+ * which the lint accepts — two copies of one rule, drifting toward silent data
+ * loss.
  */
 export function dropUnwitnessedFeatures(features, body) {
   if (!Array.isArray(features) || !body) return features ?? []
-  const hay = String(body).toLowerCase()
-  return features.filter((feature) => {
-    const whole = String(feature).toLowerCase()
-    if (hay.includes(whole)) return true
-    // The lint also accepts a distinctive segment: "first-class-functions" is
-    // witnessed by "functions". Mirror that, or this drops tags the lint accepts.
-    return whole.split('-').some(seg => seg.length >= 5 && hay.includes(seg))
-  })
+  return features.filter(feature => featureWitnessed(feature, body))
 }
 
 /** Assemble the body from the drafted sections, in the contract's order. */

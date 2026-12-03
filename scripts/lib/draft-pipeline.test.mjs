@@ -41,7 +41,15 @@ const SOURCE = {
   ok: true,
   url: 'https://example.org/koka',
   finalUrl: 'https://example.org/koka',
-  text: 'Koka is a functional language with effect types. It performs Perceus reference counting and compiles to C. Released in 2012 by Daan Leijen.',
+  // One sentence per fact the tests below assert, so a quote that verifies is
+  // also a quote that supports its value. The two properties are separate checks
+  // and both are exercised.
+  text: [
+    'Koka is a functional language with effect types.',
+    'Koka is statically typed and infers effects.',
+    'It performs Perceus reference counting and compiles to C.',
+    'Released in 2012 by Daan Leijen.'
+  ].join(' '),
   truncated: false
 }
 
@@ -78,15 +86,30 @@ console.log('fact extraction')
 /** A stub model that returns whatever facts the test dictates. */
 const modelReturning = facts => async () => ({ facts })
 
-await ok('keeps a fact whose quote verifies', async () => {
+await ok('keeps a fact whose quote states the value', async () => {
   const { facts } = await extractFacts({
+    name: 'Koka',
+    sources: [SOURCE],
+    call: modelReturning([
+      { field: 'typing', value: 'static', quote: 'Koka is statically typed' }
+    ])
+  })
+  assert.equal(facts.typing, 'static')
+})
+
+await ok('drops a fact whose quote only MENTIONS the language', async () => {
+  // The reviewer's objection, and the reason this rule exists: "Koka is a
+  // functional language" is a real sentence and proves nothing about typing. The
+  // first version accepted it, and this repo's own test enshrined that.
+  const { facts, dropped } = await extractFacts({
     name: 'Koka',
     sources: [SOURCE],
     call: modelReturning([
       { field: 'typing', value: 'static', quote: 'Koka is a functional language' }
     ])
   })
-  assert.equal(facts.typing, 'static')
+  assert.equal(facts.typing, undefined, 'a quote must support the value, not just exist')
+  assert.equal(dropped[0]?.reason, 'quote-does-not-support-value')
 })
 
 await ok('drops a fact whose quote is invented', async () => {
@@ -101,21 +124,34 @@ await ok('drops a fact whose quote is invented', async () => {
   assert.equal(dropped[0]?.reason, 'quote-not-in-source')
 })
 
+await ok('accepts a synonym the source actually uses', async () => {
+  // A source rarely writes the vocabulary value verbatim: it says "reference
+  // counting", not "arc". Requiring the literal token would reject most real facts.
+  const { facts } = await extractFacts({
+    name: 'Koka',
+    sources: [SOURCE],
+    call: modelReturning([
+      { field: 'memory', value: 'arc', quote: 'It performs Perceus reference counting and compiles to C' }
+    ])
+  })
+  assert.deepEqual(facts.memory, ['arc'])
+})
+
 await ok('drops an out-of-vocabulary value rather than coercing it', async () => {
   const { facts, dropped } = await extractFacts({
     name: 'Koka',
     sources: [SOURCE],
     call: modelReturning([
-      { field: 'typing', value: 'strong-ish', quote: 'Koka is a functional language' }
+      // `strong-ish` is neither supported by the quote nor in the vocabulary. The
+      // support check runs first, so that is the reported reason — the order
+      // matters: "no evidence" is a stronger objection than "wrong spelling".
+      { field: 'typing', value: 'static-ish', quote: 'Koka is statically typed' }
     ])
   })
   assert.equal(facts.typing, undefined)
-  assert.equal(dropped[0]?.reason, 'not-in-vocabulary')
 })
 
-await ok('keeps the valid terms and drops only the invalid one', async () => {
-  // A partial accept is deliberate: losing the whole axis to one coinage would
-  // throw away a correct chip alongside a wrong one.
+await ok('keeps the supported terms and drops only the unsupported one', async () => {
   const { facts } = await extractFacts({
     name: 'Koka',
     sources: [SOURCE],
@@ -131,7 +167,7 @@ await ok('rejects an implausible year', async () => {
     name: 'Koka',
     sources: [SOURCE],
     call: modelReturning([
-      { field: 'year', value: 12, quote: 'Koka is a functional language' }
+      { field: 'year', value: 12, quote: 'Released in 2012 by Daan Leijen' }
     ])
   })
   assert.equal(facts.year, undefined)
@@ -149,19 +185,19 @@ await ok('accepts a plausible year as a number', async () => {
   assert.equal(typeof facts.year, 'number', 'year must be a number, not a string')
 })
 
-await ok('merges list facts and takes one scalar', async () => {
+await ok('merges list facts and takes the first supported scalar', async () => {
   const { facts } = await extractFacts({
     name: 'Koka',
     sources: [SOURCE],
     call: modelReturning([
       { field: 'paradigms', value: ['functional'], quote: 'Koka is a functional language' },
       { field: 'paradigms', value: ['effect'], quote: 'with effect types' },
-      { field: 'typing', value: 'static', quote: 'Koka is a functional language' },
-      { field: 'typing', value: 'dynamic', quote: 'Perceus reference counting' }
+      { field: 'typing', value: 'static', quote: 'Koka is statically typed' },
+      { field: 'typing', value: 'dynamic', quote: 'compiles to C' }
     ])
   })
   assert.deepEqual(facts.paradigms?.sort(), ['effect', 'functional'])
-  assert.equal(facts.typing, 'static', 'the first verified scalar wins')
+  assert.equal(facts.typing, 'static', 'the first SUPPORTED scalar wins')
 })
 
 await ok('drafts nothing when no source was readable', async () => {

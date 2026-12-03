@@ -1,26 +1,36 @@
-# Draft an entry for a queued suggestion, and open it as a PR.
+# Draft an entry for a confirmed suggestion, and open it as a PR.
 #
 # This is the executor docs/suggestion-intake-plan.md §6.3 describes: the
 # authoring model and the review gate are unchanged, only the thing that runs them
-# is automated. §15 is explicit that "auto-merged drafting" is NOT built — merge
+# is automated. §15 is explicit that auto-merged drafting is NOT built — merge
 # stays manual, and that is the quality guarantee.
 #
-# Two triggers, both deliberate:
+# ── Two jobs, and why the split is load-bearing ────────────────────────────
 #
-#   workflow_dispatch  the owner asking for a specific issue (the §9c path, minus
-#                      the session). Inputs are an issue number and optional
-#                      sources; without sources the step refuses to draft rather
-#                      than inventing from memory.
+# Reviewers caught that the first version fetched submitter-supplied URLs from a
+# job holding `contents: write` and the decrypted production environment. That
+# turns a suggestion into an SSRF primitive: a redirect to `169.254.169.254` or to
+# a service on the runner's own network would be fetched by a job with a write
+# token and real credentials.
 #
-#   issues: labeled    a `queued` suggestion being marked `ready-to-draft`. This is
-#                      a human action on purpose: §6.3 requires one PR per
-#                      priority band so each is reviewable in a sitting, and
-#                      drafting every confirmed issue automatically would defeat
-#                      that. The label IS the approval to spend tokens.
+# So fetching happens in `research`, which has:
 #
-# GATES run before the PR exists. A draft that fails lint is never opened as a PR,
-# because a `needs-review` label on a failing branch teaches a reviewer to ignore
-# red checks — the same reason `ci.yml` gates `deploy.yml`.
+#   permissions: contents: read        no write token at all
+#   no environment                     no decrypted secrets
+#
+# and `draft` — which does hold the write token — never touches the network for
+# source material. It reads the text `research` saved as an artifact. The URL
+# policy in `scripts/lib/public-url.mjs` still runs as defence in depth, but the
+# isolation is what makes a bypass uninteresting.
+#
+# ── Triggers ───────────────────────────────────────────────────────────────
+#
+#   workflow_dispatch  the owner naming an issue (the §9c path, minus a session)
+#   issues: labeled    `ready-to-draft` applied to a queued suggestion
+#
+# The label is a deliberate human action: §6.3 requires one PR per priority band so
+# each is reviewable in a sitting, and drafting every confirmed issue on a schedule
+# would defeat that. The label IS the approval to spend tokens.
 
 name: Draft entry from suggestion
 
@@ -28,35 +38,168 @@ on:
   workflow_dispatch:
     inputs:
       issue:
-        description: 'Issue number to draft from (a queued suggestion)'
+        description: 'Issue number of a queued suggestion to draft'
         required: true
         type: string
       additional_sources:
-        description: 'Extra source URLs, one per line (the issue''s own URL is used automatically)'
+        description: 'Extra source URLs, one per line (the issue''s confirmed URLs are used automatically)'
         required: false
         type: string
   issues:
     types: [labeled]
 
-# One draft at a time: two runs editing the corpus would race the branch name.
 concurrency:
   group: draft-entry-${{ github.event.issue.number || inputs.issue }}
   cancel-in-progress: false
 
-permissions:
-  contents: write
-  pull-requests: write
-  issues: write
+permissions: {}
 
 jobs:
-  draft:
-    # For the label trigger, only the explicit go-ahead. `queued` alone is not
-    # enough — a queue can hold a dozen confirmed requests, and drafting them all
-    # on a schedule is the behaviour §6.3 rules out.
+  # ---------------------------------------------------------------- research
+  #
+  # Read-only, secret-free. Fetches the confirmed sources and saves the extracted
+  # text for `draft` to consume. This job is the one that connects to
+  # submitter-controlled hosts.
+  research:
     if: |
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'issues' && github.event.label.name == 'ready-to-draft')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      slug: ${{ steps.read.outputs.slug }}
+      ok: ${{ steps.read.outputs.ok }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Only the confirmed echo is trusted. The issue body is author-editable, so a
+      # submitter can rewrite it after confirmation — and #61 already carries both
+      # a superseded echo and the confirmed one. Reading "every bot comment" would
+      # let either win.
+      #
+      # The confirmed echo is identified by its label state at confirmation time:
+      # a `queued` issue's echo is the bot comment posted while it was queued.
+      - name: Read the confirmed request
+        id: read
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE: ${{ github.event.issue.number || inputs.issue }}
+          EXTRA: ${{ inputs.additional_sources }}
+        run: |
+          set -euo pipefail
+          mkdir -p .draft
+
+          LABELS=$(gh issue view "$ISSUE" --json labels -q '.labels[].name' | sort | tr '\n' ' ')
+          echo "labels: $LABELS"
+
+          # Queue validation. `queued` alone is not enough to draft: needs-curator
+          # is a curator decision (§4a) and a duplicate has nothing to expand.
+          case "$LABELS" in
+            *"needs-curator"*) echo "::error::#${ISSUE} is needs-curator — a curator decision, not a draft"; exit 1 ;;
+            *"needs-info"*)    echo "::error::#${ISSUE} is needs-info — missing what the drafter needs"; exit 1 ;;
+            *"duplicate"*)     echo "::error::#${ISSUE} is duplicate — nothing to expand"; exit 1 ;;
+          esac
+          case "$LABELS" in
+            *"queued"*) : ;;
+            *) echo "::error::#${ISSUE} is not queued — confirm it before drafting"; exit 1 ;;
+          esac
+
+          STATE=$(gh issue view "$ISSUE" --json state -q .state)
+          [ "$STATE" = "OPEN" ] || { echo "::error::issue #$ISSUE is not open"; exit 1; }
+
+          # The confirmed echo: the LAST bot-authored comment, which is the one
+          # written when the issue was queued. Earlier echoes are superseded.
+          gh issue view "$ISSUE" --json comments \
+            -q '[.comments[] | select(.author.login | endswith("[bot]"))] | last | .body // ""' \
+            > .draft/echo.txt
+          if [ ! -s .draft/echo.txt ]; then
+            echo "::error::no confirmed echo found; cannot establish the request type, slug, or sources"; exit 1
+          fi
+
+          # The request type must be one the pipeline handles: a new entry or a
+          # language-stub expansion. A correction is one field on one row and is
+          # applied by the intake skill, not drafted.
+          if grep -qiE 'request to \*\*expand\*\*' .draft/echo.txt; then
+            ROUTE=expand
+          elif grep -qiE 'request for a \*\*new entry\*\*' .draft/echo.txt; then
+            ROUTE=new
+          else
+            echo "::error::could not classify the request from the confirmed echo"; exit 1
+          fi
+          echo "route=$ROUTE" >> "$GITHUB_OUTPUT"
+
+          # The target comes from the ECHO, not the body.
+          SLUG=$(grep -oE '/languages/[a-z0-9-]+' .draft/echo.txt | head -1 | sed 's#/languages/##')
+          if [ -z "$SLUG" ]; then
+            # A new entry's echo states the row it would live at, so the absence of
+            # a slug is a malformed echo, not something to guess from the title.
+            echo "::error::the confirmed echo names no target row"; exit 1
+          fi
+          echo "slug=$SLUG" >> "$GITHUB_OUTPUT"
+
+          # Sources: the URLs in the ECHO (what was confirmed), plus anything the
+          # operator supplied. `|| true` because grep exits 1 on no match, and
+          # `pipefail` would otherwise abort before the extra sources are read.
+          { grep -oE 'https?://[^ )>"`]+' .draft/echo.txt || true
+            printf '%s\n' "$EXTRA"
+          } | grep -v '^$' | sort -u | head -5 > .draft/sources.txt
+
+          echo "sources:"; sed 's/^/  /' .draft/sources.txt || true
+          if [ ! -s .draft/sources.txt ]; then
+            echo "::error::the echo names no source; the drafter will not invent one"; exit 1
+          fi
+
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      # Fetch through the URL policy, keeping text only. `public-url.mjs` validates
+      # the first hop and every redirect; this job holds no credentials, so a
+      # bypass reaches nothing worth taking.
+      - name: Fetch sources
+        env:
+          SLUG: ${{ steps.read.outputs.slug }}
+        run: |
+          set -euo pipefail
+          node scripts/lib/fetch-sources.mjs \
+            --in .draft/sources.txt \
+            --out .draft/sources.json
+          node -e "
+            const s=require('./.draft/sources.json');
+            console.log('readable:', s.filter(x=>x.ok).length, '/', s.length);
+          "
+
+      - name: Upload the research bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: research
+          path: .draft/
+          retention-days: 1
+
+  # ------------------------------------------------------------------- draft
+  #
+  # Holds the write token. Never contacts a submitter-controlled host: it reads the
+  # text `research` already fetched.
+  draft:
+    needs: research
+    if: needs.research.outputs.ok == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
     environment:
       name: azure-prod
 
@@ -74,96 +217,51 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # The model, Brave, and GitHub keys are all inside the committed ciphertext;
-      # `.env.keys` holds the only secret. Same pattern as deploy-intake.yml.
+      - name: Download the research bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: research
+          path: .draft/
+
+      # The model key is inside the ciphertext. Fetching already happened, so this
+      # job's network use is limited to the model endpoint.
       - name: Decrypt environment
         uses: ./.github/actions/decrypt-env
         with:
           dotenv-private-key: ${{ secrets.DOTENV_PRIVATE_KEY_PRODUCTION }}
           environment: production
 
-      # Read the queued issue: its title, body, and the echo comment. The echo is
-      # the snapshot — the body is author-editable, so downstream reads the
-      # comment when one exists (the skill's rule, applied here).
-      - name: Read the suggestion
-        id: read
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ISSUE: ${{ github.event.issue.number || inputs.issue }}
-          EXTRA: ${{ inputs.additional_sources }}
-        run: |
-          set -euo pipefail
-
-          STATE=$(gh issue view "$ISSUE" --json state -q .state)
-          if [ "$STATE" != "OPEN" ]; then
-            echo "::error::issue #$ISSUE is not open"; exit 1
-          fi
-
-          gh issue view "$ISSUE" --json body -q .body > .draft/issue-body.txt 2>/dev/null || {
-            mkdir -p .draft; gh issue view "$ISSUE" --json body -q .body > .draft/issue-body.txt
-          }
-          gh issue view "$ISSUE" --json comments -q '.comments[] | select(.author.login | endswith("[bot]")) | .body' \
-            > .draft/echo.txt || true
-
-          # The target row: `re: languages/<slug>` when present, else the issue title.
-          SLUG=$(sed -n 's/^re: languages\/\([a-z0-9-]*\).*/\1/p' .draft/issue-body.txt | head -1)
-          if [ -z "$SLUG" ]; then
-            SLUG=$(gh issue view "$ISSUE" --json title -q .title | sed -E 's/^suggestion: *//' | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/-*$//')
-          fi
-          echo "slug=$SLUG" >> "$GITHUB_OUTPUT"
-
-          # Sources: every http(s) URL in the body or echo, plus anything supplied.
-          # Filtered to primary-looking hosts is NOT this step's job — the drafter
-          # fetches them and reports what failed, which is more honest than a
-          # host allowlist guessing in a shell script.
-          { grep -oE 'https?://[^ )>"]+' .draft/issue-body.txt .draft/echo.txt 2>/dev/null | cut -d: -f2- ; printf '%s\n' "$EXTRA"; } \
-            | sort -u | head -5 > .draft/sources.txt
-
-          echo "sources:"; sed 's/^/  /' .draft/sources.txt
-          if [ ! -s .draft/sources.txt ]; then
-            echo "::warning::no source URL found; the drafter will refuse rather than invent"
-          fi
-
       - name: Draft
-        id: draft
         env:
           ISSUE: ${{ github.event.issue.number || inputs.issue }}
+          SLUG: ${{ needs.research.outputs.slug }}
         run: |
           set -euo pipefail
+          node scripts/draft-entry.mjs \
+            --slug "$SLUG" \
+            --sources-json .draft/sources.json 2>&1 | tee .draft/run.log
 
-          SLUG="${{ steps.read.outputs.slug }}"
-          ARGS=(--slug "$SLUG")
-          while IFS= read -r url; do
-            [ -n "$url" ] && ARGS+=(--source "$url")
-          done < .draft/sources.txt
-
-          node scripts/draft-entry.mjs "${ARGS[@]}" 2>&1 | tee .draft/run.log
-
-          if [ ! -s "content/languages/$SLUG.md" ]; then
-            echo "::error::no entry produced"; exit 1
-          fi
           if grep -q '^TODO: Write the wiki article' "content/languages/$SLUG.md"; then
             echo "::error::the entry is still a stub — the drafter declined"; exit 1
           fi
 
-      # The gates run in CI on the PR as well; running them here means a failing
-      # draft never becomes a review request.
+      # The same gate CI runs. A PR opened with GITHUB_TOKEN does not get its CI
+      # triggered automatically (GitHub suppresses the recursive run), so relying on
+      # CI to catch a bad draft would open a PR with no checks and wait for approval
+      # to run any. Running `lint:all` here means a failing draft never becomes a
+      # review request, and the PR body says so.
       - name: Gates
         run: |
           set -euo pipefail
-          npm run lint:frontmatter
-          npm run lint:body
-          npm run lint:taxonomy
-          npx markdownlint-cli2 "content/languages/${{ steps.read.outputs.slug }}.md"
+          npm run lint:all
 
       - name: Open a pull request
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ISSUE: ${{ github.event.issue.number || inputs.issue }}
+          SLUG: ${{ needs.research.outputs.slug }}
         run: |
           set -euo pipefail
-
-          SLUG="${{ steps.read.outputs.slug }}"
           BRANCH="draft/${SLUG}-${ISSUE}"
 
           git config user.name "lambdafolio-drafter"
@@ -173,9 +271,10 @@ jobs:
           git commit -m "draft($SLUG): entry proposed from #${ISSUE}
 
           Generated by scripts/draft-entry.mjs in the draft-entry workflow.
-          Facts were quote-verified against the fetched sources; anything the
-          sources did not state is omitted. Review before merging — merge stays
-          manual by design (docs/suggestion-intake-plan.md §15)."
+          Each fact carries a quote verified against the fetched source, and the
+          quote was checked to support the value it is attached to. Anything the
+          sources did not establish is omitted. Review before merging — merge
+          stays manual by design (docs/suggestion-intake-plan.md §15)."
           git push -u origin "$BRANCH"
 
           {
@@ -187,10 +286,14 @@ jobs:
             cat .draft/run.log
             echo '```'
             echo
-            echo "**Facts are quote-verified**: every value was matched back to a"
-            echo "sentence in the fetched source text, and anything unestablished"
-            echo "was dropped rather than guessed. Features the prose did not"
-            echo "mention were withdrawn from the frontmatter."
+            echo "**Facts are quote-verified and quote-supported.** Every value was"
+            echo "matched back to a sentence in the fetched text, and that sentence"
+            echo "had to state the value — not merely mention the language."
+            echo "Unsupported values were dropped, and features the prose did not"
+            echo "mention were withdrawn."
+            echo
+            echo "**Fetching was isolated.** The sources were fetched in a"
+            echo "read-only, secret-free job; this job never contacted them."
             echo
             echo "## Review checklist"
             echo

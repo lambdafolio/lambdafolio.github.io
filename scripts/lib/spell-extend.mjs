@@ -1,32 +1,30 @@
 /**
- * Add the unknown words a drafted entry introduced to `cspell-words.txt`.
+ * Spelling checks for a drafted entry: REPORT, never mutate.
  *
- * ── Why this exists ────────────────────────────────────────────────────────
+ * ── What this is not ───────────────────────────────────────────────────────
  *
- * `npm run lint:spelling` is one of the PR gates, and a drafted entry mentions
- * vocabulary no general dictionary carries: module names (`vstd`), tool names
- * (`verusfmt`), project coinages. Without this step every draft fails the gate on
- * terms that are *correct* — and the tempting fix is to loosen the gate, which is
- * how a spelling lint stops catching misspellings.
+ * The first version appended unknown words to `cspell-words.txt` with a
+ * near-match typo guard. A reviewer showed why both halves were wrong:
  *
- * So the pipeline extends the dictionary instead. The file's own header states the
- * policy: "Add to it when a real new term appears; do NOT add a misspelling here."
- * This only adds words that cspell flagged in text the model wrote from verified
- * sources, and it reports every addition so a review can see them.
+ *   - the typo guard needs a real dictionary to compare against, and
+ *     `cspell-words.txt` holds only coinages — it does not contain `function`, so
+ *     a misspelling there has no neighbour to be caught by;
+ *   - it edited a shared corpus file, while the workflow stages only the entry —
+ *     so a draft that relied on the addition failed the PR's own spelling gate.
  *
- * ── What it refuses to add ─────────────────────────────────────────────────
+ * §6.5's direction is to report for the curator. A drafted entry mentioning a
+ * project coinage is a normal outcome, and a human eye is the right control —
+ * not a machine quietly teaching the dictionary new words.
  *
- * Anything that looks like a typo rather than a coinage: a word within edit
- * distance 1 of a real dictionary word is almost certainly a misspelling, and
- * silently blessing it would hide the bug the lint exists to find. Those are
- * reported instead, and the caller fails.
+ * ── What remains ───────────────────────────────────────────────────────────
+ *
+ * `unknownWordsIn` reports the words a file introduced. `looksLikeTypo` is kept
+ * because the *workflow* uses it to annotate a suspected misspelling in the PR
+ * body; it never decides anything on its own.
  */
 import { execFileSync } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ROOT } from './taxonomy-vocab.mjs'
-
-const WORDS_FILE = join(ROOT, 'cspell-words.txt')
 
 /**
  * Run cspell on one file and parse its report.
@@ -34,18 +32,34 @@ const WORDS_FILE = join(ROOT, 'cspell-words.txt')
  * `cspell` exits non-zero when it finds anything, so the output is read from the
  * error rather than the result. The `--no-summary` flag keeps the body to just the
  * issue lines.
+ *
+ * A *configuration* failure (cspell missing, a bad cspell.json) produces no
+ * `Unknown word` lines, which would be indistinguishable from a clean file — so
+ * a non-zero exit with no parsable issue lines THROWS. Silence must never be
+ * reported as success.
  */
-function unknownWordsIn(file) {
+export function unknownWordsIn(file) {
   let output = ''
+  let failed = false
   try {
     output = execFileSync('npx', ['cspell', '--no-progress', '--no-summary', file], {
       encoding: 'utf8',
       cwd: ROOT
     })
   } catch (err) {
+    failed = true
     output = String(err.stdout ?? '') + String(err.stderr ?? '')
   }
-  return [...new Set([...output.matchAll(/Unknown word \(([^)]+)\)/g)].map(m => m[1]))]
+
+  const words = [...new Set([...output.matchAll(/Unknown word \(([^)]+)\)/g)].map(m => m[1]))]
+
+  // A non-zero exit that produced no issue lines is not a clean file — it is a
+  // broken invocation. Treating it as a pass is how a spelling gate goes quiet.
+  if (failed && words.length === 0) {
+    throw new Error(`cspell failed without reporting issues: ${output.trim().slice(0, 300) || '(no output)'}`)
+  }
+
+  return words
 }
 
 /**
@@ -150,4 +164,4 @@ export function extendDictionary(file, { apply = true } = {}) {
   return { added, typos }
 }
 
-export { unknownWordsIn }
+export { looksLikeTypo as _looksLikeTypo }
