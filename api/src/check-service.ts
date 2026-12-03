@@ -11,7 +11,7 @@
  * behaviour is covered by a manual run against the deployed endpoint.
  */
 import assert from 'node:assert/strict'
-import { confirm, parse, BadRequest, __useTestConfigForTests } from './service.js'
+import { confirm, parse, submitAsUser, BadRequest, __useTestConfigForTests } from './service.js'
 
 let passed = 0
 /** Run one assertion, recording pass/fail. The promise is awaited by callers. */
@@ -89,6 +89,17 @@ const stubFetch: StubFetch = async (url, init) => {
     return { json: async () => ({ success: true }) }
   }
 
+  // The OAuth token exchange. Stubbed so `submitAsUser` can be exercised without
+  // a real code; the token itself is never asserted on, only that the issue is
+  // created with one.
+  if (target.includes('github.com/login/oauth/access_token')) {
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ access_token: 'gho_stub_user_token' })
+    }
+  }
+
   throw new Error(`unexpected fetch: ${target}`)
 }
 
@@ -99,6 +110,14 @@ globalThis.fetch = stubFetch as unknown as typeof fetch
 // The service requires its config to have loaded; provide the minimum it reads.
 process.env.GITHUB_REPO = 'lambdafolio/lambdafolio.github.io'
 process.env.GITHUB_TOKEN = 'test-token'
+
+// OAuth client credentials for the `submitAsUser` tests. Placeholders: the token
+// exchange is stubbed, and these tests assert on the issue the service builds,
+// never on a real token. They must be set *after* any ambient clearing above, or
+// `oauthConfigured()` reports false and the path throws before reaching the
+// behaviour under test.
+process.env.GITHUB_APP_CLIENT_ID = 'test-client-id'
+process.env.GITHUB_APP_CLIENT_SECRET = 'test-client-secret'
 
 /**
  * Force the PAT fallback.
@@ -295,13 +314,50 @@ await ok('no issue means no echo comment', async () => {
 })
 
 await ok('confirm re-parses instead of trusting a client proposal', async () => {
+  // A malicious client claims a different entry; the service must ignore it.
   reset()
   modelReply = CORRECTION
-  // A malicious client claims a different entry; the service must ignore it.
   await confirm({ text: 'datalog paradigms', proposal: { entry: 'languages/linux', field: 'memory' } })
   const rederived = createdIssues[0]
   if (!rederived) throw new Error('expected one created issue')
   assert.ok(rederived.body.includes('datalog'), 'the service re-derives from text')
+})
+
+console.log('oauth submit (user-authored)')
+
+await ok('a confirmed submission arrives queued, not confirm-needed', async () => {
+  // The site form confirms before the issue exists. Without `confirmed` the issue
+  // would be labelled `confirm-needed` and carry an echo telling its own author
+  // to reply "yes" — asking them to confirm what they just confirmed.
+  reset()
+  modelReply = CORRECTION
+  const result = await submitAsUser({ text: 'datalog paradigms are logic', code: 'code' })
+  assert.equal(result.created, true)
+  assert.ok(createdIssues[0]?.labels.includes('queued'))
+  assert.ok(!createdIssues[0]?.labels.includes('confirm-needed'))
+  assert.ok(!/Reply \*\*yes\*\*/.test(createdIssues[0]?.body ?? ''), 'no request for a second confirmation')
+})
+
+await ok('the reading appears once — in the body, not also as a comment', async () => {
+  // Posting the echo as a comment as well showed the same paragraph twice, which
+  // is what made the thread look like it was asking for approval repeatedly.
+  reset()
+  modelReply = CORRECTION
+  await submitAsUser({ text: 'datalog paradigms are logic', code: 'code' })
+  assert.equal(createdIssues.length, 1)
+  assert.equal(postedComments.length, 0, 'the body is the record; no duplicate comment')
+
+  const body = createdIssues[0]?.body ?? ''
+  // Matched without the markdown emphasis, which sits between the words.
+  const occurrences = (body.match(/I read this as a/g) ?? []).length
+  assert.equal(occurrences, 1, 'the reading must appear exactly once')
+})
+
+await ok('a refused submission creates no issue on the OAuth path', async () => {
+  reset()
+  modelReply = DUPLICATE
+  await assert.rejects(() => submitAsUser({ text: 'Datalog', code: 'code' }), BadRequest)
+  assert.equal(createdIssues.length, 0, 'a duplicate never reaches the tracker')
 })
 
 console.log('protection: honeypot')

@@ -68,12 +68,27 @@ function labelsFor(verdict, findings, extra = []) {
  * question as "may it be worked on". A well-formed proposal is `confirm-needed`
  * until the submitter agrees with the echo; only the confirmation reply
  * promotes it to `queued` (see scripts/confirm-submission.mjs).
+ *
+ * A proposal that arrives **already confirmed** skips that wait: the site form
+ * asked the visitor first, before the issue existed. Passing `confirmed` here is
+ * what lets the echo say "this is queued" instead of asking for a reply that has
+ * already happened.
  */
-function stateFor(verdict) {
-  return verdict === 'queued' ? 'confirm-needed' : verdict
+function stateFor(verdict, confirmed) {
+  if (verdict !== 'queued') return verdict
+  return confirmed ? 'queued' : 'confirm-needed'
 }
 
-function buildReport(proposal) {
+/**
+ * Build the verdict, labels and comment for one proposal.
+ *
+ * `options.confirmed` marks a submission whose author agreed with the reading
+ * *before* the issue existed — the OAuth path in `api/src/service.ts`. It is off
+ * by default so the issue-template path, where the echo is the first thing the
+ * submitter sees, keeps asking for a confirmation it genuinely needs.
+ */
+function buildReport(proposal, options = {}) {
+  const confirmed = options.confirmed === true
   const corpus = loadCorpus()
 
   // `declined` is reserved for "this is not a language". It is a curator
@@ -131,7 +146,7 @@ function buildReport(proposal) {
       ? needsSlugOverride(proposal.proposed)
       : false
     const verdict = verdictFor(findings, { needsCurator: slugWarning })
-    const state = stateFor(verdict)
+    const state = stateFor(verdict, confirmed)
     const extra = slugWarning ? ['slug-override-needed'] : []
 
     return {
@@ -145,7 +160,7 @@ function buildReport(proposal) {
       // the field was absent, which is itself the baseline: adding a first value
       // is a change, not a no-op.
       baseline: { field: proposal.field, value: currentValue ?? null },
-      comment: renderCorrectionEcho(proposal, findings, resolved, state)
+      comment: renderCorrectionEcho(proposal, findings, resolved, state, confirmed)
     }
   }
 
@@ -164,24 +179,24 @@ function buildReport(proposal) {
 
     if (!target) {
       const verdict = verdictFor(findings)
-      const state = stateFor(verdict)
+      const state = stateFor(verdict, confirmed)
       return {
         verdict,
         state,
         labels: labelsFor(state, findings),
         findings,
-        comment: renderEnrichEcho(proposal, findings, null, state)
+        comment: renderEnrichEcho(proposal, findings, null, state, confirmed)
       }
     }
 
     const verdict = verdictFor(findings)
-    const state = stateFor(verdict)
+    const state = stateFor(verdict, confirmed)
     return {
       verdict,
       state,
       labels: labelsFor(state, findings),
       findings,
-      comment: renderEnrichEcho(proposal, findings, target, state)
+      comment: renderEnrichEcho(proposal, findings, target, state, confirmed)
     }
   }
 
@@ -192,7 +207,7 @@ function buildReport(proposal) {
   })
   const slugWarning = proposal.name ? needsSlugOverride(proposal.name) : false
   const verdict = verdictFor(findings)
-  const state = stateFor(verdict)
+  const state = stateFor(verdict, confirmed)
   const extra = slugWarning ? ['slug-override-needed'] : []
 
   return {
@@ -200,7 +215,7 @@ function buildReport(proposal) {
     state,
     labels: labelsFor(state, findings, extra),
     findings,
-    comment: renderNewEntryEcho(proposal, findings, slug, state)
+    comment: renderNewEntryEcho(proposal, findings, slug, state, confirmed)
   }
 }
 
@@ -215,8 +230,16 @@ function renderChecks(findings) {
  *
  * It has to agree with the label: telling a submitter "reply yes to queue it" on
  * an issue labelled `needs-curator` is a promise the pipeline cannot keep.
+ *
+ * `queued` only reaches here when the submission arrived already confirmed — the
+ * site form asked before the issue existed. Telling that author to reply "yes"
+ * asked them to confirm what they had just confirmed, which is the round trip
+ * this line exists to avoid.
  */
 function closingLine(state) {
+  if (state === 'queued') {
+    return 'Queued — you confirmed this before the issue was opened, so nothing further is needed. Reply if the reading is wrong and I will re-read it.'
+  }
   if (state === 'confirm-needed') {
     return 'Reply **yes** to queue it, or correct me in a sentence. Nothing is applied until you confirm.'
   }
@@ -259,7 +282,7 @@ function openingLine(kind, state, resolved) {
   return `I read this as a request for a **new entry**.${q}`
 }
 
-function renderCorrectionEcho(proposal, findings, resolved, state) {
+function renderCorrectionEcho(proposal, findings, resolved, state, confirmed = false) {
   const lines = [openingLine('correction', state, resolved), '']
   if (proposal.field) lines.push(`- **Field** — \`${proposal.field}\``)
   if (proposal.proposed != null) {
@@ -269,20 +292,18 @@ function renderCorrectionEcho(proposal, findings, resolved, state) {
   if (proposal.sources?.length) {
     lines.push(`- **Source** — ${proposal.sources.join(' ')}`)
   }
-  if (proposal.rationale) lines.push('', `> ${proposal.rationale}`)
 
   lines.push(...renderChecks(findings))
   lines.push('', closingLine(state))
   return lines.join('\n')
 }
 
-function renderNewEntryEcho(proposal, findings, slug, state) {
+function renderNewEntryEcho(proposal, findings, slug, state, confirmed = false) {
   const lines = [openingLine('new-entry', state, null), '']
   if (proposal.name) lines.push(`- **Language** — ${proposal.name}`)
   if (slug) lines.push(`- **Row would live at** — \`/languages/${slug}\``)
   if (proposal.aliases?.length) lines.push(`- **Also known as** — ${proposal.aliases.join(', ')}`)
   if (proposal.sources?.length) lines.push(`- **Source** — ${proposal.sources.join(' ')}`)
-  if (proposal.rationale) lines.push('', `> ${proposal.rationale}`)
 
   lines.push(...renderChecks(findings))
   lines.push('', closingLine(state))
@@ -296,12 +317,11 @@ function renderNewEntryEcho(proposal, findings, slug, state) {
  * article") because that is the one thing the submitter cannot see from their own
  * request, and it is the difference between "fill this in" and "go deeper".
  */
-function renderEnrichEcho(proposal, findings, target, state) {
+function renderEnrichEcho(proposal, findings, target, state, confirmed = false) {
   const lines = [openingLine('enrich', state, target), '']
   if (target) lines.push(`- **Entry** — \`/${target.collection ?? 'languages'}/${target.slug}\``)
   else if (proposal.entry) lines.push(`- **Entry** — \`${proposal.entry}\``)
   if (proposal.sources?.length) lines.push(`- **Source** — ${proposal.sources.join(' ')}`)
-  if (proposal.rationale) lines.push('', `> ${proposal.rationale}`)
 
   lines.push(...renderChecks(findings))
   lines.push('', closingLine(state))

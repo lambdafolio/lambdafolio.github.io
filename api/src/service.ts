@@ -123,7 +123,10 @@ export class BadRequest extends Error {
 }
 
 /** Ask the model, with the same prompt and repair pass the CLI uses. */
-async function parseText(text: string): Promise<{ proposal: Proposal; report: Report }> {
+async function parseText(
+  text: string,
+  options: { confirmed?: boolean } = {}
+): Promise<{ proposal: Proposal; report: Report }> {
   const corpus = loadCorpus()
   const { raw } = await requestProposal({
     system: systemPrompt(),
@@ -160,7 +163,7 @@ async function parseText(text: string): Promise<{ proposal: Proposal; report: Re
   })
 
   const proposal = normalise(raw, corpus)
-  const report = buildReport(proposal)
+  const report = buildReport(proposal, { confirmed: options.confirmed === true })
   return { proposal, report }
 }
 
@@ -208,19 +211,25 @@ function summarise(report: Report): EchoSummary {
  * POST /api/parse — text in, proposal + verdict out. Creates nothing.
  *
  * Deliberately side-effect free: a visitor who submits something wrong, or
- * changes their mind at the echo, must not leave a stray issue behind. It is
- * also why this endpoint can be cheap to call on every blur without guilt.
+ * changes their mind at the echo, must not leave a stray issue behind.
+ *
+ * `body.preview` renders the reading as it *will* appear if filed through the
+ * site: the site confirms before the issue exists, so the preview must not end by
+ * asking the visitor to reply "yes" — the next click authorises, it does not
+ * reply. Without this the page showed one closing line and the issue carried
+ * another, which is exactly the confusion it was meant to remove.
  */
 export async function parse(body: unknown): Promise<{ echo: EchoSummary; proposal: Proposal }> {
   ensureSecrets()
   const text = submissionText(body)
+  const preview = (body as { preview?: unknown } | null)?.preview === true
 
   if (!text) throw new BadRequest('Write something first — a name, a link, or one sentence.')
   if (text.length > MAX_CHARS) {
     throw new BadRequest(`That is ${text.length} characters; the limit is ${MAX_CHARS}.`)
   }
 
-  const { proposal, report } = await parseText(text)
+  const { proposal, report } = await parseText(text, { confirmed: preview })
   // The proposal is echoed but NOT trusted later: `confirm` re-parses from the
   // original text. A client could otherwise edit the parsed values and have the
   // service create an issue nobody checked.
@@ -286,6 +295,10 @@ export async function confirm(body: unknown): Promise<ConfirmResult> {
   // normally posts that comment, but it skips these issues — they arrive already
   // `queued` and without the `suggestion` label that triggers triage — so the
   // service has to publish its own or the consumer has nothing to read.
+  //
+  // NOTE: this is the *bot-authored* path only. `submitAsUser` deliberately does
+  // not post it, because there the issue is the author's own and the body is the
+  // record — posting both showed the same paragraph twice (see submitAsUser).
   await postEcho(issue.number, report.comment)
 
   return { created: true, issue }
@@ -330,7 +343,11 @@ export async function submitAsUser(input: {
     throw new BadRequest(`That is ${text.length} characters; the limit is ${MAX_CHARS}.`)
   }
 
-  const { proposal, report } = await parseText(text)
+  // `confirmed: true` here is the whole point of this path: the visitor agreed
+  // with the echo in the page *before* the OAuth redirect. Without it the issue
+  // would arrive labelled `confirm-needed` and carry an echo telling its author
+  // to reply "yes" — asking them to confirm what they had just confirmed.
+  const { proposal, report } = await parseText(text, { confirmed: true })
 
   if (!['queued', 'needs-curator'].includes(report.verdict)) {
     // A duplicate or needs-info request is answered in the page, not written to
@@ -347,11 +364,21 @@ export async function submitAsUser(input: {
     token
   })
 
-  // The author can see their own echo in the issue body, and the skill reads the
-  // comment. Posting it also means the very first reply is possible: the author
-  // and the echo's author now differ by design, which is what the reply handler
-  // checks for.
-  await postEcho(issue.number, report.comment)
+  // No echo comment here.
+  //
+  // The issue body already carries the full reading (see createIssue), and an
+  // earlier revision posted the same text again as a comment — byte-identical, so
+  // the thread showed the same paragraph, including "Reply yes to queue it",
+  // twice. On a pre-confirmed issue that instruction was wrong on both copies.
+  //
+  // One copy is enough, and the body is the better place for it: it is written in
+  // the same atomic call that creates the issue, so there is no window where an
+  // issue exists without its explanation, and no second API call to fail.
+  //
+  // The body is author-editable, which is why the skill historically preferred a
+  // comment. That trade is accepted here because this issue is already `queued`:
+  // nothing downstream re-reads the body to decide anything, so editing it can
+  // change the record but not the state.
 
   return { created: true, issue }
 }
@@ -427,9 +454,13 @@ async function createIssue(
   // "fill this stub out" would create an issue the skill reads as a new entry.
   if (kind === 'enrich') labels.push('enrich')
 
+  // The body carries the whole record in one atomic write: the submission, then
+  // the service's reading of it. No separate echo comment (see submitAsUser) —
+  // posting the same text twice made the thread repeat itself.
   const body = [
-    'Submitted through the site form and confirmed inline before this issue existed,',
-    'so it arrives pre-confirmed. The parse below is the service\'s own reading.',
+    'Submitted through the site form and confirmed by its author before this issue',
+    'existed, so it arrives already queued. The reading below is the service\'s own,',
+    'included so the request and its interpretation stay together.',
     '',
     '```text',
     text,

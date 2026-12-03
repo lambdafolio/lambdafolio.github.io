@@ -36,6 +36,72 @@ export class IntakeError extends Error {
   }
 }
 
+/** The server's reading of a submission, as `/api/parse` returns it. */
+export interface Preview {
+  /** `queued` when the request is well-formed; anything else is a refusal. */
+  verdict: string
+  state: string
+  /** The same prose the issue body will carry. */
+  comment: string
+  findings: Array<{ code: string; severity: string; message: string }>
+}
+
+/**
+ * Ask what the submission means, without authorising anything.
+ *
+ * `/api/parse` is side-effect free, so this is safe to call before the visitor
+ * commits. It exists because the echo used to be visible only *after* the OAuth
+ * redirect: the visitor confirmed on GitHub, then met a reading they had never
+ * seen, often one that disagreed with them. Showing the reading first turns
+ * confirmation into an informed act instead of a leap.
+ *
+ * A refusal (`duplicate`, `needs-info`) is a successful preview, not an error —
+ * the caller renders the comment either way.
+ */
+export async function previewSuggestion(text: string): Promise<Preview> {
+  const base = intakeBase()
+  if (!base) throw new IntakeError('Sign-in submission is not configured for this build.')
+
+  let response: Response
+  try {
+    response = await fetch(`${base}/api/parse`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      // `preview` makes the server render the reading as it will appear once
+      // filed — no "reply yes", because the next step authorises rather than
+      // replies. Without it the page showed one closing line and the issue
+      // carried another.
+      body: JSON.stringify({ text, preview: true })
+    })
+  } catch {
+    throw new IntakeError('Could not reach the suggestion service.', 0)
+  }
+
+  const payload = await response.json().catch(() => null) as Record<string, unknown> | null
+
+  if (!response.ok) {
+    const message = typeof payload?.error === 'string'
+      ? payload.error
+      : 'The suggestion service could not read that.'
+    throw new IntakeError(message, response.status)
+  }
+
+  const echo = (payload?.echo ?? {}) as Record<string, unknown>
+  const findings = Array.isArray(echo.findings)
+    ? (echo.findings as Preview['findings']).filter(f => f && typeof f.message === 'string')
+    : []
+  const comment = typeof echo.comment === 'string' ? echo.comment : ''
+
+  if (!comment) throw new IntakeError('The suggestion service returned no reading.', 0)
+
+  return {
+    verdict: typeof echo.verdict === 'string' ? echo.verdict : 'unknown',
+    state: typeof echo.state === 'string' ? echo.state : 'unknown',
+    comment,
+    findings
+  }
+}
+
 /**
  * Ask the function for a GitHub authorise URL, then navigate to it.
  *

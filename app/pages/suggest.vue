@@ -31,7 +31,8 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
-  IntakeError, draftKey, githubIssueUrl, intakeAvailable, startGithubSubmit
+  IntakeError, draftKey, githubIssueUrl, intakeAvailable, previewSuggestion, startGithubSubmit,
+  type Preview
 } from '~/utils/intake'
 
 const MAX_CHARS = 2000
@@ -138,6 +139,42 @@ const empty = computed(() => trimmed.value.length === 0)
 const starting = ref(false)
 const sendError = ref('')
 
+/**
+ * The step before authorising: what the service thinks the text means.
+ *
+ * Two steps rather than one, because the alternative shipped first and was wrong
+ * for the visitor: they confirmed on GitHub, came back, and only then met a
+ * reading they had never seen — one that sometimes disagreed with them, on a
+ * request already filed. Showing it here makes the authorise click an informed
+ * decision, and lets a misreading be fixed before anything exists.
+ *
+ * `queued` is the only verdict worth authorising. A refusal (`duplicate`,
+ * `needs-info`) is shown with its reason and no GitHub button — the form is the
+ * place to fix it, not the tracker.
+ */
+const preview = ref<Preview | null>(null)
+const previewing = ref(false)
+
+/** Whether the reading passed every check and can be filed. */
+const previewOk = computed(() => preview.value?.verdict === 'queued')
+
+/**
+ * The reading with its markdown emphasis removed.
+ *
+ * The echo is written for a GitHub comment, so it carries `**bold**` and
+ * backticked values. Rendering it into a `<pre>` showed those literally, which
+ * read as corruption rather than emphasis. This strips the markers for display
+ * and leaves the GitHub comment untouched — the same string still goes to the
+ * issue, where the markdown is meaningful.
+ */
+const plainReading = computed(() => {
+  const text = preview.value?.comment ?? ''
+  return text
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/^>\s?/gm, '')
+})
+
 /** The prefilled-issue fallback, which needs no backend. */
 const fallbackUrl = computed(() => githubIssueUrl(trimmed.value))
 
@@ -154,6 +191,7 @@ const honeypot = ref('')
 function onInput(value: string) {
   text.value = value
   touched.value = true
+  resetPreview()
   try {
     if (value.trim()) sessionStorage.setItem(key.value, value)
     else sessionStorage.removeItem(key.value)
@@ -162,7 +200,31 @@ function onInput(value: string) {
   }
 }
 
-/** Start the GitHub handoff. The page navigates away on success. */
+/**
+ * Two steps, not one.
+ *
+ * `Send` asks the service what it understood and shows the answer. The
+ * *authorise* click is a separate act, taken with the reading in front of you —
+ * which is the difference between confirming a request and discovering it.
+ */
+async function onCheck() {
+  if (empty.value || tooLong.value || previewing.value) return
+  if (honeypot.value.trim()) return
+
+  sendError.value = ''
+  previewing.value = true
+  preview.value = null
+
+  try {
+    preview.value = await previewSuggestion(trimmed.value)
+  } catch (err) {
+    sendError.value = err instanceof IntakeError ? err.message : 'Could not read that.'
+  } finally {
+    previewing.value = false
+  }
+}
+
+/** Start the GitHub handoff, once the reading has been accepted. */
 async function onSend() {
   if (empty.value || tooLong.value || starting.value) return
   if (honeypot.value.trim()) {
@@ -180,6 +242,12 @@ async function onSend() {
     sendError.value = err instanceof IntakeError ? err.message : 'Could not start the sign-in.'
     starting.value = false
   }
+}
+
+/** Any edit invalidates a reading taken against the previous text. */
+function resetPreview() {
+  preview.value = null
+  sendError.value = ''
 }
 
 function clearForm() {
@@ -287,14 +355,30 @@ definePageMeta({
           because there is nothing to ask for.
         -->
         <UButton
-          v-if="inline"
+          v-if="inline && !preview"
+          color="neutral"
+          variant="solid"
+          :loading="previewing"
+          :disabled="empty || tooLong || previewing"
+          label="Check"
+          @click="onCheck"
+        />
+        <UButton
+          v-else-if="inline && previewOk"
           color="neutral"
           variant="solid"
           icon="i-lucide-github"
           :loading="starting"
-          :disabled="empty || tooLong || starting"
-          label="Send with GitHub"
+          :disabled="starting"
+          label="Queue it with GitHub"
           @click="onSend"
+        />
+        <UButton
+          v-else-if="inline"
+          color="neutral"
+          variant="ghost"
+          label="Edit the text"
+          @click="resetPreview"
         />
         <UButton
           v-else
@@ -335,17 +419,35 @@ definePageMeta({
         </a>.
       </p>
 
+      <!-- The reading, shown before the visitor commits to anything. This is the
+           step that used to happen only after the redirect, so the visitor met a
+           reading of their own words they had never been shown. -->
+      <div
+        v-if="preview"
+        class="mt-4 rounded-lg border p-4 space-y-2"
+        :class="previewOk ? 'border-(--ui-border-accented)' : 'border-red-900/60'"
+      >
+        <pre class="text-xs whitespace-pre-wrap opacity-80 font-sans leading-relaxed">{{ plainReading }}</pre>
+        <p v-if="previewOk" class="text-xs opacity-60">
+          If that is right, the next click opens GitHub to authorise — one click if
+          you are signed in — and files it under your account.
+        </p>
+        <p v-else class="text-xs opacity-70">
+          That cannot be queued as written. Edit the text above and check again;
+          nothing has been filed.
+        </p>
+      </div>
+
       <p v-else-if="!empty && inline" class="text-xs opacity-50 mt-2">
-        Send takes you to GitHub to authorise — one click if you are already signed
-        in — and brings you back here. Your text comes back with you. Nothing is
-        queued until you authorise.
+        Check reads your text and shows you what we understood. Nothing is filed,
+        and no account is touched, until you authorise.
       </p>
     </div>
 
     <p class="text-xs opacity-60 mt-6 leading-relaxed">
-      A GitHub account is required to post. That is the spam control, and it also means
-      the issue is yours: reply “yes” and it is queued, reply with a correction and we
-      re-read you. Nothing is published from this box.
+        A GitHub account is required to post — that is the spam control, and it also
+        means the issue is yours. Nothing is published from this box, and you can
+        correct the reading in the issue afterwards if we got it wrong.
     </p>
 
     <h2 class="text-xs tracking-widest opacity-60 mt-8">ALL OF THESE WORK</h2>
