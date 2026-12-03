@@ -241,6 +241,23 @@ it('the triage job runs for a comment on a queued issue', async () => {
   assert.match(gate, /'suggestion'/, 'the issues branch is still gated on suggestion')
 })
 
+it('the triage job also runs for a comment on a suggestion issue', async () => {
+  // The complementary half, and the one a later edit broke: a plain "yes" on a
+  // template-created issue (`suggestion`, not yet `queued`) is how a submission
+  // is confirmed. Gating comments on `queued` alone silently killed that path.
+  //
+  // Asserted by isolating the comment branch and requiring that it accepts
+  // `suggestion` *or* `queued`.
+  const fs = await import('node:fs')
+  const triage = fs.readFileSync(new URL('../../.github/workflows/triage.yml', import.meta.url), 'utf8')
+  const gate = triage.match(/\n    if: \|\n([\s\S]*?)\n    runs-on/)?.[1] ?? ''
+  const commentBranch = gate.match(/issue_comment'[\s\S]*?\)/)?.[0] ?? ''
+
+  assert.ok(commentBranch.includes("'suggestion'"), 'a comment on a suggestion issue must reach the job')
+  assert.ok(commentBranch.includes("'queued'"), 'and so must a comment on a queued one')
+  assert.match(commentBranch, /\|\|/, 'the two are alternatives, not both required')
+})
+
 it('the parse step is still restricted to issue events and reparses', async () => {
   // Widening the job gate must not turn a bare "yes" into a second parse: the
   // parse step's own guard is what prevents that, so it has to survive.
