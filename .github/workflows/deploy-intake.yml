@@ -222,10 +222,21 @@ jobs:
           SMOKE_TEXT: 'Datalog'
         run: |
           set -euo pipefail
+          # `properties.defaultHostName`, not `defaultHostName`: on a Flex
+          # Consumption app the CLI does not surface the hostname at the top
+          # level, so the shorter query yields an empty string. The old app this
+          # replaced did answer the top-level form, which is why the bug only
+          # appeared after the move to Flex.
           HOST=$(az functionapp show \
             --resource-group "$RESOURCE_GROUP" \
             --name "$FUNCTION_APP_NAME" \
-            --query defaultHostName -o tsv)
+            --query 'properties.defaultHostName' -o tsv)
+          # An empty HOST makes curl exit 6 ("could not resolve host") and the
+          # step fails with no useful message, so say what actually went wrong.
+          if [ -z "$HOST" ] || [ "$HOST" = "None" ]; then
+            echo "::error::could not resolve the app hostname; nothing to smoke test"
+            exit 1
+          fi
           echo "host: $HOST"
 
           CODE=$(curl -s -o /tmp/empty.json -w '%{http_code}' \
