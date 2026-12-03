@@ -32,7 +32,7 @@ jobs:
       contents: read
     steps:
       - name: Create or update labels
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             // name, colour, description. Colours follow GitHub's own palette

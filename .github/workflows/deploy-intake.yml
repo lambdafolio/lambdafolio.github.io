@@ -1,0 +1,272 @@
+name: Deploy intake API
+
+# Infrastructure and code for the suggestion-intake Function App.
+#
+# Authentication is OIDC: no service-principal password is stored anywhere. The
+# federated credential trusts this workflow's subject, and the three identifiers
+# it needs live in the `azure-prod` GitHub Environment — the same shape as
+# final-hill/cathedral, so the two projects are operated the same way.
+#
+# Secrets are NOT passed as template parameters beyond the two the app needs:
+# the dotenvx private key (which unlocks the committed .env.production) and the
+# GitHub token used to open issues. Everything else — the Ollama key above all —
+# stays inside the ciphertext and is decrypted by the Function at runtime.
+#
+# ## Order matters, and it is load-bearing
+#
+# An ARM redeploy of this template REPLACES the app's whole settings collection:
+# measured on the live app, a setting the template did not declare was removed
+# by the next deploy. `az functionapp deployment source config-zip` works by
+# setting `WEBSITE_RUN_FROM_PACKAGE` to the blob URL of the package it uploaded,
+# so if infrastructure were applied *after* code, it would delete that setting
+# and leave the app with no package to mount — which is exactly the 503-with-
+# control-plane-Running failure this pipeline is designed to avoid.
+#
+# Hence: one job, ordered infra -> stage -> code -> smoke, never reordered, and
+# the template never declares `WEBSITE_RUN_FROM_PACKAGE` (the deployer owns it).
+#
+# See docs/intake-api-plan.md §4 (configuration) and §6 (this pipeline).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - 'api/**'
+      - '.azure/**'
+      - '.github/workflows/deploy-intake.yml'
+      - '.github/actions/decrypt-env/**'
+      # The package embeds these, so a change to any of them changes the
+      # deployed behaviour and must trigger a redeploy:
+      #
+      #   content/languages/**      the corpus the parser resolves against
+      #   scripts/**                the shared parser and rulebook
+      #   content.config.ts         the collection schema
+      #   app/utils/taxonomy.ts     vocabulary membership
+      #   app/utils/slugify.ts      slug rules
+      #   app/data/taxonomy.generated.ts
+      #   .env.production           ciphertext (a key rotation)
+      #
+      # Without these, adding a language left the API answering "new entry" for
+      # a name the corpus already had, and a parser fix or key rotation could sit
+      # undeployed indefinitely. See the `files` list in api/build.mjs — this
+      # filter has to cover exactly those inputs.
+      - 'content/languages/**'
+      - 'content.config.ts'
+      - 'scripts/**'
+      - 'app/utils/taxonomy.ts'
+      - 'app/utils/slugify.ts'
+      - 'app/data/taxonomy.generated.ts'
+      - '.env.production'
+  # Reusable, so the site's own deploy can call it after merging a change that
+  # touches the API — the two artifacts are deployed by one ordered pipeline
+  # instead of two racing ones.
+  workflow_call:
+
+# Only one deployment at a time: a second concurrent run would race the
+# resource-group deployment and could leave app settings from an older commit.
+concurrency:
+  group: deploy-intake-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  RESOURCE_GROUP: lambdafolio-prod-rg
+  FUNCTION_APP_NAME: lambdafolio-prod-intake
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: azure-prod
+    steps:
+      - uses: actions/checkout@v7
+
+      # Provides AZURE_OIDC_CLIENT_ID / _TENANT_ID / _SUBSCRIPTION_ID and
+      # DOTENV_PRIVATE_KEY_PRODUCTION, and decrypts .env.production into
+      # GITHUB_ENV so later steps can read the same values the app will.
+      - name: Decrypt environment
+        uses: ./.github/actions/decrypt-env
+        with:
+          dotenv-private-key: ${{ secrets.DOTENV_PRIVATE_KEY_PRODUCTION }}
+          environment: production
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ env.AZURE_OIDC_CLIENT_ID }}
+          tenant-id: ${{ env.AZURE_OIDC_TENANT_ID }}
+          subscription-id: ${{ env.AZURE_OIDC_SUBSCRIPTION_ID }}
+
+      - name: Deploy infrastructure
+        # az CLI rather than azure/bicep-deploy: the `parameters` input on that
+        # action takes JSON/YAML, which breaks multi-line secret values. Secrets
+        # arrive through `env:` so they never appear in the logged command.
+        #
+        # Resource-group scope, because the group is created once by
+        # scripts/bootstrap-intake-oidc.sh. That keeps the identity's role
+        # narrow (Contributor on one group, not the subscription).
+        env:
+          BICEP_DOTENV_KEY: ${{ secrets.DOTENV_PRIVATE_KEY_PRODUCTION }}
+          BICEP_APP_ID: ${{ env.GITHUB_APP_ID }}
+          BICEP_APP_KEY: ${{ env.GITHUB_APP_PRIVATE_KEY }}
+          BICEP_APP_OWNER: ${{ env.GITHUB_APP_INSTALLATION_OWNER }}
+        run: |
+          set -euo pipefail
+          az deployment group create \
+            --name "intake-${GITHUB_RUN_NUMBER}" \
+            --resource-group "$RESOURCE_GROUP" \
+            --template-file .azure/main.bicep \
+            --parameters \
+              baseName=lambdafolio \
+              environment=prod \
+              "dotenvPrivateKeyProduction=$BICEP_DOTENV_KEY" \
+              "githubAppId=$BICEP_APP_ID" \
+              "githubAppPrivateKey=$BICEP_APP_KEY" \
+              "githubAppInstallationOwner=$BICEP_APP_OWNER"
+
+      # Stage exactly what the app needs and nothing else.
+      #
+      # The repo-relative layout is preserved (`api/`, `scripts/`, `content/`,
+      # `app/`) rather than flattened, because `api/src/service.mjs` imports
+      # `../../scripts/parse-submission.mjs` — the same depth it uses locally. A
+      # flattened package would resolve those to the wrong place, and rewriting
+      # the imports would break local dev instead. Only `host.json` and a root
+      # `package.json` (whose `main` points into `api/src/functions`) have to sit
+      # at the package root, which is where the Functions host looks for them.
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          # Matches `nodeVersion` in .azure/main.bicep. The build runs on the same
+          # major the app runs on, so a syntax or API difference shows up here
+          # rather than as a cold-start failure in Azure.
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: api/package-lock.json
+
+      - name: Build the API
+        # TypeScript is compiled here, not in the template. `npm run build` runs
+        # tsc and then stages the non-code files the compiled output reads
+        # (corpus, taxonomy, .env.production) into api/dist, so the package root
+        # mirrors the repository — see api/build.mjs for why that matters.
+        run: |
+          set -euo pipefail
+          cd api
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm run build
+          npm test
+
+      - name: Package
+        # The zip's contents ARE the deployment package root under Flex
+        # Consumption, so it is built from api/dist. Dependencies ship inside it:
+        # the package is served read-only from blob, so the platform never runs
+        # `npm install`.
+        run: |
+          set -euo pipefail
+          rm -f build/intake.zip && mkdir -p build
+          echo "==> installing production dependencies"
+          rm -rf build/deps && mkdir -p build/deps
+          cp api/package.json build/deps/
+          (cd build/deps && npm install --omit=dev --no-audit --no-fund --loglevel=error)
+          mkdir -p api/dist/node_modules
+          cp -r build/deps/node_modules/. api/dist/node_modules/
+          rm -rf build/deps
+          echo "==> modules: $(find api/dist/node_modules -maxdepth 1 -mindepth 1 | wc -l)"
+          # `package.json` and `host.json` are staged by api/build.mjs, which owns
+          # the "dist is a runnable package" contract. Copying them here as well
+          # was where they went missing: the manifest was never in the zip at all,
+          # so the worker had no `main` and every route 404'd.
+          test -f api/dist/package.json || { echo "api/dist/package.json missing"; exit 1; }
+          test -f api/dist/host.json || { echo "api/dist/host.json missing"; exit 1; }
+          (cd api/dist && zip -qr "$OLDPWD/build/intake.zip" .)
+          ls -lh build/intake.zip
+
+      - name: Deploy code
+        # Package deployment (the platform API it calls is `OneDeploy`) is the
+        # ONLY code-deployment technology Flex Consumption supports. It does not
+        # support ZIP push, external package URL, source control, or local Git —
+        # see the deployment-technology availability table. A plain blob PUT plus
+        # a restart therefore deploys nothing: the app keeps whatever package the
+        # platform last recorded, and a fresh app stays undeployed while the
+        # restart cheerfully returns 200.
+        #
+        # Push tools also do not write to the deployment container directly; they
+        # hand the package to the app's deployment endpoint, which validates it,
+        # stores it in the container, and records it as the active package.
+        # `az functionapp deploy` does exactly that and waits for the operation.
+        run: |
+          set -euo pipefail
+          az functionapp deploy \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "$FUNCTION_APP_NAME" \
+            --src-path build/intake.zip \
+            --type zip \
+            --restart true \
+            --timeout 600000
+
+      - name: Smoke test
+        # Three checks, each proving a different layer. A deploy that returns 200
+        # proves nothing: the failure mode that cost an afternoon was an app
+        # reporting `Running` in the control plane while both its HTTP and SCM
+        # hosts returned 503 because the worker never started.
+        #
+        #   1. routing + CORS + handler  -> 400 for an empty submission
+        #   2. worker + deps + corpus    -> 200 with a real verdict (costs one
+        #      model call, which is the point: it proves dotenvx decrypted the
+        #      key and loadCorpus found the entries)
+        #   3. preflight                 -> the site's fetch would otherwise fail
+        #      with a network error that looks like the API being down
+        env:
+          SMOKE_TEXT: 'Datalog'
+        run: |
+          set -euo pipefail
+          HOST=$(az functionapp show \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "$FUNCTION_APP_NAME" \
+            --query defaultHostName -o tsv)
+          echo "host: $HOST"
+
+          CODE=$(curl -s -o /tmp/empty.json -w '%{http_code}' \
+            -X POST "https://$HOST/api/parse" \
+            -H 'Content-Type: application/json' -d '{"text":""}')
+          echo "empty -> $CODE | $(cat /tmp/empty.json)"
+          if [ "$CODE" != "400" ]; then
+            echo "::error::expected 400 for an empty submission, got $CODE"
+            exit 1
+          fi
+
+          CODE=$(curl -s -o /tmp/real.json -w '%{http_code}' \
+            -X POST "https://$HOST/api/parse" \
+            -H 'Content-Type: application/json' \
+            -d "{\"text\":\"$SMOKE_TEXT\"}")
+          echo "parse -> $CODE | $(head -c 300 /tmp/real.json)"
+          if [ "$CODE" != "200" ]; then
+            echo "::error::expected 200 for a real submission, got $CODE"
+            exit 1
+          fi
+
+          # `Datalog` is already in the corpus, so the correct reading is a
+          # duplicate — which also proves the rulebook ran rather than just the
+          # model being reachable.
+          VERDICT=$(python3 -c "import json;print(json.load(open('/tmp/real.json'))['echo']['verdict'])")
+          echo "verdict: $VERDICT"
+          if [ "$VERDICT" != "duplicate" ]; then
+            echo "::error::expected 'duplicate' for '$SMOKE_TEXT', got '$VERDICT'"
+            exit 1
+          fi
+
+          PRE=$(curl -s -o /dev/null -w '%{http_code}' -X OPTIONS \
+            "https://$HOST/api/parse" \
+            -H 'Origin: https://lambdafolio.github.io' \
+            -H 'Access-Control-Request-Method: POST')
+          echo "preflight -> $PRE"
+          if [ "$PRE" != "204" ] && [ "$PRE" != "200" ]; then
+            echo "::error::preflight returned $PRE"
+            exit 1
+          fi
+
+          echo "all smoke checks passed"

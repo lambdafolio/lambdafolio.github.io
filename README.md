@@ -107,6 +107,19 @@ npm run scaffold:features          # create missing feature stubs
 npm run scaffold:features -- --candidates   # recompute the promotion tier
 ```
 
+The intake API has its own gates, run from the repository root:
+
+```sh
+npm run typecheck:api              # tsc --strict over api/src
+npm run build:api                  # compile + stage runtime files into api/dist
+npm run test:api                   # the API's three assertion suites
+```
+
+`npm run test:all` runs the corpus suites *and* the API suite. `npm run
+lint:all` covers only the corpus (<code>content/</code>, <code>docs/</code>,
+Markdown and filter algebra) and deliberately does not compile TypeScript — the
+API is a separate package with its own lockfile.
+
 Prose is the *reading layer* over the schema, so it links rather than
 asserts: every mechanism the code tour demonstrates links to the
 documentation section that defines it, and every attributed claim links to
@@ -298,6 +311,13 @@ public/               static assets (logos, icons, web manifest)
 server/plugins/       feed generation hook (items from Content + git dates)
 scripts/              migration + maintenance scripts
 docs/                 plans, migration records, feature backlogs
+api/                  suggestion-intake Function App (TypeScript, own gates)
+.azure/               Bicep for the Function App (Flex Consumption)
 .devcontainer/        dev container (Node 26, VS Code extensions, gh CLI)
 .github/              Pages deploy workflow, agent skills
 ```
+
+The `api/` package is independent of the site: it has its own
+`package.json`, `tsconfig.json` and lockfile, and its own gates
+(`npm run typecheck:api`, `npm run build:api`, `npm run test:api`). Nothing at
+the repository root imports it, so `npm ci` at the root does not install it.

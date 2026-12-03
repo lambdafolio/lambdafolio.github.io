@@ -176,7 +176,10 @@ useSeoMeta({ title: 'Compare languages' })
     </section>
 
     <!-- Matrix -->
-    <table v-if="compared.length >= 2" class="lang-table">
+    <!-- `.lang-table` cannot shrink below its content, so the scroller has to
+         be an ancestor rather than a class on the table itself. -->
+    <div v-if="compared.length >= 2" class="overflow-x-auto">
+      <table class="lang-table">
       <thead>
         <tr>
           <th class="w-36">
@@ -208,7 +211,8 @@ useSeoMeta({ title: 'Compare languages' })
           </td>
         </tr>
       </tbody>
-    </table>
+      </table>
+    </div>
 
     <p v-else-if="compared.length === 1" class="opacity-60 text-sm">
       Add at least one more language to compare.

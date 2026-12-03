@@ -161,13 +161,25 @@ definePageMeta({
       </span>
     </div>
 
-    <div v-if="!visible.length" class="text-sm opacity-70 my-8">
-      Nothing matches. Row counts here come from corpus state, so a row disappears
-      as soon as its facts are filled.
-    </div>
+    <UEmpty
+      v-if="!visible.length"
+      variant="naked"
+      icon="i-lucide-search-x"
+      title="Nothing matches"
+      description="Row counts come from corpus state, so a row disappears as soon as its facts are filled."
+      class="my-8"
+    />
 
     <!-- The table -->
-    <div v-else class="overflow-x-auto border border-(--ui-border-accented) rounded-lg">
+    <!--
+      `relative` is required, not cosmetic. The header's action column is an
+      `sr-only` span, which is `position: absolute`; with no positioned ancestor
+      it takes the initial containing block, so it sits at the table's far-right
+      static position and escapes the `overflow-x-auto` clip below. That leaked
+      ~92px of horizontal document scroll at 375px while the wrapper itself
+      scrolled correctly.
+    -->
+    <div v-else class="relative overflow-x-auto border border-(--ui-border-accented) rounded-lg">
       <table class="w-full text-sm border-collapse">
         <thead>
           <tr class="text-xs tracking-widest opacity-60 text-left">
@@ -219,12 +231,14 @@ definePageMeta({
     </div>
 
     <div v-if="pageCount > 1" class="flex justify-center mt-6">
+      <!-- Same reason as the index: the edge/sibling set is wider than a phone. -->
       <UPagination
         v-model:page="page"
         :total="visible.length"
         :items-per-page="PAGE_SIZE"
         :sibling-count="1"
         show-edges
+        :ui="{ list: 'flex flex-wrap items-center justify-center gap-1' }"
       />
     </div>
 

@@ -166,6 +166,32 @@ export default defineNuxtConfig({
 
   css: ['~/assets/css/main.css'],
 
+  // The design is dark-only (ported from a dark-only Jekyll theme), so the mode is
+  // FORCED rather than defaulted.
+  //
+  // `preference: 'dark'` alone is not enough: it only sets the default for a
+  // visitor with no saved choice. `@nuxtjs/color-mode` resolves a stored
+  // `nuxt-color-mode` value first, so a returning visitor who once had `light` or
+  // `system` saved still got the light token set — measured as `html.light` with
+  // `--ui-bg: #fff` under a black body, and the brand overrides now live under
+  // `.dark`, so the mismatch is worse than before.
+  //
+  // `data-color-mode-forced` is the module's own escape hatch: both its client
+  // and server plugins honour the attribute over the stored preference. It is set
+  // on `<html>` for every page here, so the class is always `dark`.
+
+  // Palette for Nuxt UI's own scale-based tokens (`--ui-color-primary-*`).
+  // The templates mostly reference `var(--ui-primary)` directly, which is set
+  // in main.css; this covers the few utilities that resolve through the scale.
+  appConfig: {
+    ui: {
+      colors: {
+        primary: 'neutral',
+        neutral: 'neutral'
+      }
+    }
+  },
+
   // Build-time facts for the feed (server/plugins/feed.ts). Private runtime
   // config is a build-time constant here, not an env override: it is derived
   // from the checked-out revision, and the static build bakes it in.
@@ -183,7 +209,9 @@ export default defineNuxtConfig({
   // https://lambdafolio.github.io/ — no `baseURL` prefix.
   app: {
     head: {
-      htmlAttrs: { lang: 'en-US' },
+      // `data-color-mode-forced` pins the mode for every page. See the comment
+      // above `appConfig` for why a `colorMode.preference` default is not enough.
+      htmlAttrs: { lang: 'en-US', 'data-color-mode-forced': 'dark' },
       link: [
         { rel: 'icon', type: 'image/x-icon', href: '/favicon.ico' },
         { rel: 'icon', type: 'image/png', sizes: '32x32', href: '/images/icons/favicon-32x32.png' },

@@ -15,7 +15,8 @@ const year = new Date().getFullYear()
 </script>
 
 <template>
-  <footer class="site-content_header mx-4 mt-10 mb-4 pt-4 border-t border-(--ui-border-accented)">
+  <footer class="mx-4 mt-10 mb-4">
+    <USeparator class="mb-4" />
     <div class="flex flex-wrap items-start gap-x-8 gap-y-4 text-xs">
       <div class="space-y-1.5">
         <div class="tracking-widest opacity-50">

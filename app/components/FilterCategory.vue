@@ -97,27 +97,35 @@ function onModeChange(next: string) {
     </p>
 
     <div class="flex flex-col gap-0.5">
-      <button
+      <!--
+        `tooltip` rather than the native `title` attribute: `title` is not
+        reachable by keyboard and its delay is not styleable, so the counts it
+        explains were effectively mouse-only. The text is unchanged.
+      -->
+      <UTooltip
         v-for="facet in facets"
         :key="facet.value"
-        type="button"
-        class="flex items-center justify-between w-full text-left px-2 py-1 rounded text-sm transition-colors hover:bg-elevated"
-        :class="[
-          facet.selected ? 'bg-primary/15 text-primary font-medium' : '',
-          !facet.selected && facet.unreachable ? 'opacity-40' : '',
-          !facet.selected && !facet.unreachable ? 'opacity-80' : ''
-        ]"
-        :aria-pressed="facet.selected"
-        :title="facet.selected
+        :text="facet.selected
           ? `${facet.count} of the current results carry this fact`
           : facet.unreachable
             ? `No language has this fact together with the current filters`
             : `${facet.count} result${facet.count === 1 ? '' : 's'} if you add this`"
-        @click="onToggle(facet.value)"
       >
-        <span class="capitalize truncate">{{ facet.value }}</span>
-        <span class="text-xs tabular-nums opacity-50 shrink-0">{{ facet.count }}</span>
-      </button>
+        <button
+          type="button"
+          class="flex items-center justify-between w-full text-left px-2 py-1 rounded text-sm transition-colors hover:bg-elevated"
+          :class="[
+            facet.selected ? 'bg-primary/15 text-primary font-medium' : '',
+            !facet.selected && facet.unreachable ? 'opacity-40' : '',
+            !facet.selected && !facet.unreachable ? 'opacity-80' : ''
+          ]"
+          :aria-pressed="facet.selected"
+          @click="onToggle(facet.value)"
+        >
+          <span class="capitalize truncate">{{ facet.value }}</span>
+          <span class="text-xs tabular-nums opacity-50 shrink-0">{{ facet.count }}</span>
+        </button>
+      </UTooltip>
     </div>
   </section>
 </template>

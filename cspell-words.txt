@@ -116,6 +116,7 @@ Emojicode
 Enso
 Eqlog
 Escobar
+Etcd
 FDPE
 FOOPS
 FORMES
@@ -238,6 +239,7 @@ Masami
 Meije
 Meijer
 Meijer's
+Memcached
 Menabrea
 Meseguer
 Mezini
@@ -403,6 +405,7 @@ Unpromoted
 Urbit's
 VBScript
 VHLLs
+Valkey
 Vassili
 Verdejo
 Verimag
@@ -433,6 +436,7 @@ agentscript
 alch
 andrej
 andrueandersoncs
+appsettings
 askip
 autoklang
 befunge
@@ -504,6 +508,7 @@ foldl
 foxpro
 frontmatter
 fsharp
+functionapp
 gcemetery
 handweaving
 hashiya
@@ -610,6 +615,7 @@ rosettacode
 ruvnet
 sasylf
 saz
+scaleLimit
 seqs
 showpage
 sint

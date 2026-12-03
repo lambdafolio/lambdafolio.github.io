@@ -34,7 +34,7 @@ jobs:
       contents: read
     steps:
       - name: Close unconfirmed, flag stale
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         env:
           CONFIRM_DAYS: '30'
           QUEUED_DAYS: '180'

@@ -45,7 +45,17 @@ runs:
         ENV_UPPER=$(echo "${{ inputs.environment }}" | tr '[:lower:]' '[:upper:]')
         export "DOTENV_PRIVATE_KEY_${ENV_UPPER}=$DOTENV_PRIVATE_KEY"
 
-        dotenvx decrypt -f "$ENV_FILE"
+        # Decrypt to STDOUT, never in place.
+        #
+        # `dotenvx decrypt -f "$ENV_FILE"` rewrites the committed file with the
+        # plaintext of every production secret. It then stays plaintext for the
+        # rest of the job, so the API build copies it into the deployment package
+        # and the "missing key" probe reads plaintext instead of ciphertext —
+        # shipping credentials in the artifact and silently defeating the one
+        # check that proves a failed decrypt is detected. `--stdout` leaves the
+        # tracked file as committed.
+        DOTENV_PRIVATE_KEY="$DOTENV_PRIVATE_KEY" \
+          dotenvx decrypt -f "$ENV_FILE" --stdout > "$RUNNER_TEMP/decrypted.env"
 
         # Read each variable and mask sensitive values. dotenvx writes quotes
         # around values so spaces survive; this step reads the file with grep, so
@@ -64,4 +74,7 @@ runs:
           fi
 
           echo "$key=$value" >> "$GITHUB_ENV"
-        done < <(grep -E '^[A-Z_]+=.+' "$ENV_FILE")
+        done < <(grep -E '^[A-Z_]+=.+' "$RUNNER_TEMP/decrypted.env")
+
+        # The plaintext copy has done its job; it must not survive the step.
+        rm -f "$RUNNER_TEMP/decrypted.env"
