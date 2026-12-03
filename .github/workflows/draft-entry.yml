@@ -253,15 +253,39 @@ jobs:
             echo "::error::the entry is still a stub — the drafter declined"; exit 1
           fi
 
-      # The same gate CI runs. A PR opened with GITHUB_TOKEN does not get its CI
-      # triggered automatically (GitHub suppresses the recursive run), so relying on
-      # CI to catch a bad draft would open a PR with no checks and wait for approval
-      # to run any. Running `lint:all` here means a failing draft never becomes a
-      # review request, and the PR body says so.
+      # The same gates CI runs — EXCEPT spelling, which is reported and does not
+      # fail the job.
+      #
+      # A drafted entry about a real language unavoidably names its own
+      # vocabulary: `vyperlang`, `nonreentrant`, `Titanoboa`. Those are correct
+      # terms that `cspell-words.txt` has not learned yet, and the draft itself
+      # cannot know whether they are coinages or typos — that is a curator call,
+      # which is exactly what §6.5 says to do with them: report, don't decide.
+      #
+      # Failing here would mean the pipeline cannot draft a *correct* entry for
+      # any language with its own vocabulary, so it would be useless for its
+      # purpose. The warning is surfaced in the job annotation and in the PR body,
+      # and the PR's own CI still runs `lint:all` — where a reviewer has added the
+      # words, or fixed a genuine misspelling, before merging.
       - name: Gates
         run: |
           set -euo pipefail
-          npm run lint:all
+
+          # Everything except spelling is a hard failure: those gates check
+          # correctness (schema, skeleton, links, taxonomy), not vocabulary.
+          npm run lint:frontmatter
+          npm run lint:body
+          npm run lint:taxonomy
+          npx markdownlint-cli2 "content/languages/${{ needs.research.outputs.slug }}.md"
+          npm run check:filters
+          npm run check:backlog
+
+          # Spelling is advisory. `::warning` annotates the run and never fails it.
+          npm run lint:spelling 2>&1 | tee _draft/spelling.log || true
+          if grep -qE "Unknown word" _draft/spelling.log; then
+            echo "::warning::Unknown words introduced — add real coinages to cspell-words.txt, fix typos:"
+            grep -oE "Unknown word \([^)]+\)" _draft/spelling.log | sort -u | sed 's/^/  /'
+          fi
 
       - name: Open a pull request
         env:
@@ -309,6 +333,23 @@ jobs:
             echo '- [ ] Every trait is supported by a cited source'
             echo '- [ ] Nothing was invented (compare against the sources above)'
             echo
+
+            # Spelling is the one gate that did not fail the job, so it has to be
+            # visible here — otherwise the PR's CI fails and the reason is buried
+            # in an annotation nobody reads.
+            if [ -s _draft/spelling.log ] && grep -qE "Unknown word" _draft/spelling.log; then
+              echo "### ⚠ Spelling needs a decision"
+              echo
+              echo "The draft names vocabulary \`cspell-words.txt\` does not know. Add"
+              echo "the real coinages, or fix the misspellings — the PR's CI runs"
+              echo "\`lint:all\`, so this must be resolved before merge."
+              echo
+              echo '```text'
+              grep -oE "Unknown word \([^)]+\)" _draft/spelling.log | sort -u
+              echo '```'
+              echo
+            fi
+
             echo "Closes #${ISSUE} when merged."
           } > _draft/pr-body.md
 
