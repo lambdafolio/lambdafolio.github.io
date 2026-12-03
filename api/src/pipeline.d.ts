@@ -43,7 +43,10 @@ declare module '*/scripts/parse-submission.mjs' {
 }
 
 declare module '*/scripts/triage-report.mjs' {
-  export function buildReport(proposal: unknown): import('../../api/src/service.js').Report
+  export function buildReport(
+    proposal: unknown,
+    options?: { confirmed?: boolean }
+  ): import('../../api/src/service.js').Report
 }
 
 declare module '*/scripts/lib/triage-checks.mjs' {

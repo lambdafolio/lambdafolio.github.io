@@ -84,6 +84,41 @@ it('an expansion of a thin row is queueable, not a duplicate', () => {
   assert.ok(!r.labels.includes('duplicate'))
 })
 
+it('a pre-confirmed submission is queued, and does not ask to be confirmed again', () => {
+  // The site form confirms *before* the issue exists, so its echo must not open
+  // with "Is that right?" or close by asking for a "yes" — that asked the author
+  // to confirm what they had just confirmed, once in the body and once in a
+  // duplicate comment.
+  const r = buildReport({
+    kind: 'enrich', entry: 'languages/vyper',
+    sources: ['https://vyperlang.org/']
+  }, { confirmed: true })
+
+  assert.equal(r.state, 'queued')
+  assert.doesNotMatch(r.comment, /Is that right\?/)
+  assert.doesNotMatch(r.comment, /Reply \*\*yes\*\*/)
+  assert.match(r.comment, /Queued/)
+})
+
+it('a pre-confirmed submission that would be refused is still refused', () => {
+  // Confirming a duplicate does not make it queueable; `confirmed` only changes
+  // how a *well-formed* request is labelled.
+  const r = buildReport({ kind: 'new-entry', name: 'C++', sources: ['https://isocpp.org'] }, { confirmed: true })
+  assert.equal(r.state, 'duplicate')
+})
+
+it('the reading is not repeated as both a quote and a check', () => {
+  // `checkEnrich` used to emit the rationale as a `note` finding, so the echo
+  // showed the same sentence as a block quote and again in **Checks**.
+  const r = buildReport({
+    kind: 'enrich', entry: 'languages/koka',
+    sources: ['https://github.com/koka-lang/koka'],
+    rationale: 'The submission asks to expand Koka.'
+  })
+  const occurrences = (r.comment.match(/The submission asks to expand Koka\./g) ?? []).length
+  assert.equal(occurrences, 0, 'the rationale belongs in the quote only, or nowhere')
+})
+
 it('an expansion echo names the row it would grow', () => {
   const r = buildReport({
     kind: 'enrich', entry: 'languages/koka',

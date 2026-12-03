@@ -495,7 +495,7 @@ export function checkNewEntry({ name, sources, kind }) {
  * to ask for more depth on a row that looks complete to us, and refusing that
  * would be a quality judgement, not a structural one.
  */
-export function checkEnrich({ entry, sources, note }) {
+export function checkEnrich({ entry, sources }) {
   const findings = []
   const corpus = loadCorpus()
 
@@ -534,9 +534,10 @@ export function checkEnrich({ entry, sources, note }) {
       : `/${target.collection}/${target.slug} already has an article; this asks for it to go deeper.`
   })
 
-  if (note) {
-    findings.push({ code: 'note', severity: 'info', message: note })
-  }
+  // The rationale is NOT echoed here. It already appears as the quoted reading in
+  // the same comment, so emitting it again as a finding produced a "Checks" line
+  // that repeated the sentence directly above it — one statement, presented twice,
+  // which reads as two pieces of evidence.
 
   findings.push(...checkSources(sources, { named: true }))
   return { findings, target }
