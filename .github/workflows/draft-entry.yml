@@ -101,7 +101,7 @@ jobs:
           EXTRA: ${{ inputs.additional_sources }}
         run: |
           set -euo pipefail
-          mkdir -p .draft
+          mkdir -p _draft
 
           LABELS=$(gh issue view "$ISSUE" --json labels -q '.labels[].name' | sort | tr '\n' ' ')
           echo "labels: $LABELS"
@@ -133,17 +133,17 @@ jobs:
           #      echo is the last bot comment that actually reads a submission.
           gh api "repos/${GITHUB_REPOSITORY}/issues/${ISSUE}/comments" --paginate \
             -q '[.[] | select(.user.type == "Bot") | select(.body | test("I read this as"))] | last | .body // ""' \
-            > .draft/echo.txt
-          if [ ! -s .draft/echo.txt ]; then
+            > _draft/echo.txt
+          if [ ! -s _draft/echo.txt ]; then
             echo "::error::no echo found; cannot establish the request type, slug, or sources"; exit 1
           fi
 
           # The request type must be one the pipeline handles: a new entry or a
           # language-stub expansion. A correction is one field on one row and is
           # applied by the intake skill, not drafted.
-          if grep -qiE 'request to \*\*expand\*\*' .draft/echo.txt; then
+          if grep -qiE 'request to \*\*expand\*\*' _draft/echo.txt; then
             ROUTE=expand
-          elif grep -qiE 'request for a \*\*new entry\*\*' .draft/echo.txt; then
+          elif grep -qiE 'request for a \*\*new entry\*\*' _draft/echo.txt; then
             ROUTE=new
           else
             echo "::error::could not classify the request from the confirmed echo"; exit 1
@@ -151,7 +151,7 @@ jobs:
           echo "route=$ROUTE" >> "$GITHUB_OUTPUT"
 
           # The target comes from the ECHO, not the body.
-          SLUG=$(grep -oE '/languages/[a-z0-9-]+' .draft/echo.txt | head -1 | sed 's#/languages/##')
+          SLUG=$(grep -oE '/languages/[a-z0-9-]+' _draft/echo.txt | head -1 | sed 's#/languages/##')
           if [ -z "$SLUG" ]; then
             # A new entry's echo states the row it would live at, so the absence of
             # a slug is a malformed echo, not something to guess from the title.
@@ -162,12 +162,12 @@ jobs:
           # Sources: the URLs in the ECHO (what was confirmed), plus anything the
           # operator supplied. `|| true` because grep exits 1 on no match, and
           # `pipefail` would otherwise abort before the extra sources are read.
-          { grep -oE 'https?://[^ )>"`]+' .draft/echo.txt || true
+          { grep -oE 'https?://[^ )>"`]+' _draft/echo.txt || true
             printf '%s\n' "$EXTRA"
-          } | grep -v '^$' | sort -u | head -5 > .draft/sources.txt
+          } | grep -v '^$' | sort -u | head -5 > _draft/sources.txt
 
-          echo "sources:"; sed 's/^/  /' .draft/sources.txt || true
-          if [ ! -s .draft/sources.txt ]; then
+          echo "sources:"; sed 's/^/  /' _draft/sources.txt || true
+          if [ ! -s _draft/sources.txt ]; then
             echo "::error::the echo names no source; the drafter will not invent one"; exit 1
           fi
 
@@ -182,10 +182,10 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/lib/fetch-sources.mjs \
-            --in .draft/sources.txt \
-            --out .draft/sources.json
+            --in _draft/sources.txt \
+            --out _draft/sources.json
           node -e "
-            const s=require('./.draft/sources.json');
+            const s=require('./_draft/sources.json');
             console.log('readable:', s.filter(x=>x.ok).length, '/', s.length);
           "
 
@@ -193,7 +193,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: research
-          path: .draft/
+          path: _draft/
           retention-days: 1
 
   # ------------------------------------------------------------------- draft
@@ -229,7 +229,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: research
-          path: .draft/
+          path: _draft/
 
       # The model key is inside the ciphertext. Fetching already happened, so this
       # job's network use is limited to the model endpoint.
@@ -247,7 +247,7 @@ jobs:
           set -euo pipefail
           node scripts/draft-entry.mjs \
             --slug "$SLUG" \
-            --sources-json .draft/sources.json 2>&1 | tee .draft/run.log
+            --sources-json _draft/sources.json 2>&1 | tee _draft/run.log
 
           if grep -q '^TODO: Write the wiki article' "content/languages/$SLUG.md"; then
             echo "::error::the entry is still a stub — the drafter declined"; exit 1
@@ -291,7 +291,7 @@ jobs:
             echo "## How this was produced"
             echo
             echo '```text'
-            cat .draft/run.log
+            cat _draft/run.log
             echo '```'
             echo
             echo "**Facts are quote-verified and quote-supported.** Every value was"
@@ -310,12 +310,12 @@ jobs:
             echo '- [ ] Nothing was invented (compare against the sources above)'
             echo
             echo "Closes #${ISSUE} when merged."
-          } > .draft/pr-body.md
+          } > _draft/pr-body.md
 
           gh pr create \
             --base master \
             --head "$BRANCH" \
             --title "draft(${SLUG}): entry for ${SLUG} (#${ISSUE})" \
-            --body-file .draft/pr-body.md \
+            --body-file _draft/pr-body.md \
             --label drafted-by-pipeline \
             --label needs-review
