@@ -121,13 +121,21 @@ jobs:
           STATE=$(gh issue view "$ISSUE" --json state -q .state)
           [ "$STATE" = "OPEN" ] || { echo "::error::issue #$ISSUE is not open"; exit 1; }
 
-          # The confirmed echo: the LAST bot-authored comment, which is the one
-          # written when the issue was queued. Earlier echoes are superseded.
-          gh issue view "$ISSUE" --json comments \
-            -q '[.comments[] | select(.author.login | endswith("[bot]"))] | last | .body // ""' \
+          # The confirmed echo: the bot comment that states what was understood.
+          #
+          # Two traps, both measured on #60:
+          #
+          #   1. `gh` STRIPS the `[bot]` suffix — `author.login` is
+          #      `github-actions`, so filtering on `endswith("[bot]")` matches
+          #      nothing. Use the REST API's `user.type`, which is `Bot`.
+          #   2. The LAST bot comment is *not* the echo: after confirmation the
+          #      workflow posts "Queued. It will be worked in demand order…". The
+          #      echo is the last bot comment that actually reads a submission.
+          gh api "repos/${GITHUB_REPOSITORY}/issues/${ISSUE}/comments" --paginate \
+            -q '[.[] | select(.user.type == "Bot") | select(.body | test("I read this as"))] | last | .body // ""' \
             > .draft/echo.txt
           if [ ! -s .draft/echo.txt ]; then
-            echo "::error::no confirmed echo found; cannot establish the request type, slug, or sources"; exit 1
+            echo "::error::no echo found; cannot establish the request type, slug, or sources"; exit 1
           fi
 
           # The request type must be one the pipeline handles: a new entry or a
