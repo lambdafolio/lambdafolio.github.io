@@ -20,7 +20,7 @@
 import assert from 'node:assert/strict'
 import {
   quoteIsInSources, extractFacts, renderTour, renderBody,
-  trimToCap, dropUnwitnessedFeatures
+  trimToCap, dropUnwitnessedFeatures, parseModelJson
 } from './draft-pipeline.mjs'
 
 let pass = 0
@@ -280,6 +280,32 @@ await ok('keeps a feature witnessed by a distinctive segment', () => {
   // this must agree, or it drops tags the lint would accept.
   const kept = dropUnwitnessedFeatures(['first-class-functions'], 'Functions are values here.')
   assert.deepEqual(kept, ['first-class-functions'])
+})
+
+console.log('model reply parsing')
+
+await ok('unwraps a ```json fence', () => {
+  // Measured: a whole draft failed with "non-JSON content: ```json". The prompt
+  // asks for code blocks, so the model fences its *reply* too.
+  assert.deepEqual(parseModelJson('```json\n{"a":1}\n```'), { a: 1 })
+})
+
+await ok('unwraps a fence with no language tag', () => {
+  assert.deepEqual(parseModelJson('```\n{"a":1}\n```'), { a: 1 })
+})
+
+await ok('tolerates a sentence before the JSON', () => {
+  assert.deepEqual(parseModelJson('Here is the JSON:\n{"a":1}'), { a: 1 })
+})
+
+await ok('tolerates trailing prose after a fence', () => {
+  assert.deepEqual(parseModelJson('```json\n{"a":1}\n```\nHope that helps!'), { a: 1 })
+})
+
+await ok('still rejects a reply with no JSON at all', () => {
+  // Unwrapping an envelope is not the same as accepting anything: a refusal with
+  // no payload is a real failure and must stay one.
+  assert.throws(() => parseModelJson('I cannot do that.'), /non-JSON/)
 })
 
 console.log(`\n${pass} assertion(s) passed`)

@@ -99,12 +99,43 @@ async function callModel({ system, user, temperature = 0, seed }) {
   const content = payload?.message?.content
   if (!content) throw new Error('Ollama returned no message content')
 
+  return parseModelJson(content, MODEL)
+}
+
+/**
+ * Parse a model reply that is *supposed* to be bare JSON.
+ *
+ * `format: 'json'` enforces syntax, not the absence of a code fence — and a
+ * drafting prompt that asks for code blocks reliably gets one wrapped in
+ * ```` ```json … ``` ````. Measured: a whole draft failed at this line with
+ * "Ollama returned non-JSON content: ```json".
+ *
+ * So a fenced reply is unwrapped rather than rejected: the payload inside is
+ * exactly what was asked for, and failing the run over its envelope wastes a
+ * model call and a workflow dispatch. Anything else non-JSON still throws,
+ * because that *is* a shape problem worth surfacing.
+ */
+export function parseModelJson(content, model = 'model') {
+  const text = String(content).trim()
+
+  // Strip a fenced block, with or without a language tag.
+  const fenced = text.match(/^```(?:json)?\s*\n([\s\S]*?)\n?```$/i)
+  const candidate = fenced ? fenced[1].trim() : text
+
   try {
-    return JSON.parse(content)
+    return JSON.parse(candidate)
   } catch {
-    // Reported rather than swallowed: a non-JSON reply means the prompt or the
-    // endpoint changed, and silently continuing would draft from an empty object.
-    throw new Error(`Ollama returned non-JSON content: ${String(content).slice(0, 200)}`)
+    // Last resort: take the outermost object. A model that prefixes a sentence
+    // ("Here is the JSON:") still produced usable JSON, and the extractor's own
+    // validation is what decides whether the contents are acceptable.
+    const start = candidate.indexOf('{')
+    const end = candidate.lastIndexOf('}')
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(candidate.slice(start, end + 1))
+      } catch { /* fall through to the error below */ }
+    }
+    throw new Error(`${model} returned non-JSON content: ${text.slice(0, 200)}`)
   }
 }
 
